@@ -259,7 +259,7 @@ func TestDisplayableMessageUnwrapsViewOncePhoto(t *testing.T) {
 	}
 	event := bridgeEvent{Text: messageText(message)}
 
-	applyMedia(nil, "photo-1", message, &event)
+	applyMedia(nil, "photo-1", message, &event, false)
 
 	if event.ContentType != "image" {
 		t.Fatalf("expected wrapped photo content type, got %q", event.ContentType)

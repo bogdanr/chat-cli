@@ -1121,7 +1121,7 @@ impl App {
     }
 
     fn copy_to_clipboard(&mut self, label: &str, text: &str) {
-        match Clipboard::new().and_then(|mut clipboard| clipboard.set_text(text.to_owned())) {
+        match crate::clipboard::copy_text(text) {
             Ok(()) => self.state.status = format!("copied {label}"),
             Err(error) => {
                 self.state.status = format!("clipboard unavailable; {label}: {text} ({error})");

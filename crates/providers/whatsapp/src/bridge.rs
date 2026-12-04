@@ -85,6 +85,11 @@ unsafe extern "C" {
     fn C_GroupMembers(client_id: u64, chat_jid: *const c_char) -> *mut c_char;
     fn C_UserInfo(client_id: u64, user_jid: *const c_char) -> *mut c_char;
     fn C_SubscribePresence(client_id: u64, user_jid: *const c_char) -> *mut c_char;
+    fn C_DownloadMedia(
+        client_id: u64,
+        media_id: *const c_char,
+        file_name: *const c_char,
+    ) -> *mut c_char;
     fn C_FireSyntheticMessage(message: *const c_char) -> u8;
     fn C_FreeString(value: *mut c_char);
     fn C_Disconnect(client_id: u64);
@@ -321,6 +326,20 @@ pub fn user_info(handle: ClientHandle, user_jid: &str) -> anyhow::Result<String>
 pub fn subscribe_presence(handle: ClientHandle, user_jid: &str) -> anyhow::Result<String> {
     let user_jid = CString::new(user_jid)?;
     let response = unsafe { C_SubscribePresence(handle, user_jid.as_ptr()) };
+    take_c_string(response)
+}
+
+/// Downloads media whose fetch the bridge deferred at arrival (status posts)
+/// and returns a JSON `media_downloaded` event carrying the cached path, or
+/// an `error` event. Performs network IO; call from a blocking worker.
+pub fn download_media(
+    handle: ClientHandle,
+    media_id: &str,
+    file_name: &str,
+) -> anyhow::Result<String> {
+    let media_id = CString::new(media_id)?;
+    let file_name = CString::new(file_name)?;
+    let response = unsafe { C_DownloadMedia(handle, media_id.as_ptr(), file_name.as_ptr()) };
     take_c_string(response)
 }
 

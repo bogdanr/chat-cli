@@ -133,6 +133,89 @@ pub fn default_command() -> Vec<String> {
     vec![bin, "summarize".to_owned(), "--json".to_owned()]
 }
 
+/// One-liner that installs fono on Linux (see fono's `docs/install.md`).
+/// It downloads the matching prebuilt binary, runs `sudo fono install`, and
+/// opens fono's setup wizard in the same terminal, so it must own the TTY.
+pub const INSTALL_COMMAND: &str = "curl -fsSL https://fono.page/install | sh";
+
+/// Where to send users on platforms the one-liner does not cover.
+pub const INSTALL_URL: &str = "https://github.com/bogdanr/fono/releases/latest";
+
+/// Whether [`run_installer`] can install fono on this platform.
+pub fn install_supported() -> bool {
+    cfg!(target_os = "linux")
+}
+
+/// Whether `program` can be started: a path is checked directly, a bare
+/// name is looked up on `PATH`. Bounded to one `stat` per `PATH` entry, so
+/// it is cheap enough to call from input handling.
+pub fn command_available(program: &str) -> bool {
+    if program.trim().is_empty() {
+        return false;
+    }
+    let path = std::path::Path::new(program);
+    if path.components().count() > 1 {
+        return is_executable_file(path);
+    }
+    let Some(paths) = std::env::var_os("PATH") else {
+        return false;
+    };
+    std::env::split_paths(&paths).any(|dir| {
+        is_executable_file(&dir.join(program))
+            || (cfg!(windows) && is_executable_file(&dir.join(format!("{program}.exe"))))
+    })
+}
+
+fn is_executable_file(path: &std::path::Path) -> bool {
+    let Ok(metadata) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !metadata.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        metadata.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+/// Run [`INSTALL_COMMAND`] attached to the terminal and wait for it. The
+/// caller must have handed the terminal back (left the alternate screen and
+/// raw mode) first. The TUI keeps fd 2 pointed away from the TTY, so the
+/// child's stderr is re-attached to stdout to keep sudo's prompt and the
+/// installer's progress visible.
+pub async fn run_installer() -> Result<(), String> {
+    if !install_supported() {
+        return Err(format!(
+            "automatic install is not available here; see {INSTALL_URL}"
+        ));
+    }
+    #[cfg_attr(not(unix), allow(unused_mut))]
+    let mut command = tokio::process::Command::new("sh");
+    command.arg("-c").arg(INSTALL_COMMAND);
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsFd;
+        if let Ok(stdout) = std::io::stdout().as_fd().try_clone_to_owned() {
+            command.stderr(Stdio::from(stdout));
+        }
+    }
+    let status = command
+        .status()
+        .await
+        .map_err(|error| format!("could not start the installer: {error}"))?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(format!("installer exited with {status}"))
+    }
+}
+
 /// Build the payload for an incoming message. `message_text` is the full
 /// extracted text (not the 80-char notification preview) so fono's model can
 /// understand intent; fono never speaks it verbatim.
@@ -488,6 +571,16 @@ mod tests {
         assert_eq!(command.len(), 3);
         assert_eq!(command[1], "summarize");
         assert_eq!(command[2], "--json");
+    }
+
+    #[test]
+    fn command_available_resolves_path_names_and_rejects_missing_ones() {
+        // `sh` is on PATH on every platform the test suite runs on.
+        #[cfg(unix)]
+        assert!(command_available("sh"));
+        assert!(!command_available("/nonexistent/fono-test-binary"));
+        assert!(!command_available("fono-test-binary-that-does-not-exist"));
+        assert!(!command_available(""));
     }
 
     #[tokio::test]

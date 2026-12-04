@@ -1,5 +1,6 @@
 pub mod app;
 pub mod attach;
+pub(crate) mod clipboard;
 pub mod event;
 pub mod launch;
 pub(crate) mod member_profile;

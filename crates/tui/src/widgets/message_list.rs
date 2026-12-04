@@ -10,7 +10,7 @@ use ratatui::{
     widgets::{Block, Borders, Clear, Paragraph, Scrollbar, ScrollbarOrientation, ScrollbarState},
 };
 use std::{
-    collections::{HashMap, HashSet, hash_map::DefaultHasher},
+    collections::{BTreeSet, HashMap, HashSet, hash_map::DefaultHasher},
     hash::{Hash, Hasher},
     path::{Path, PathBuf},
     sync::Arc,
@@ -143,6 +143,32 @@ fn media_hit_paths(
         .unwrap_or_default();
     let path = media_open_source(media).unwrap_or_else(|| anchor.clone());
     Some((path, anchor, retrieve))
+}
+
+/// What a click on a poll card row does.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PollHitTarget {
+    /// Vote for (single choice) or toggle (multi choice) the option at this index.
+    Option(usize),
+    /// Submit the pending multi-choice selection.
+    Submit,
+}
+
+/// A clickable row of a rendered poll card, addressed by absolute layout line.
+#[derive(Clone, Debug)]
+pub struct PollHit {
+    pub line: usize,
+    pub message_id: Arc<str>,
+    pub target: PollHitTarget,
+}
+
+/// Render-time poll state that must not invalidate the layout cache: voter
+/// display names and not-yet-submitted multi-choice selections. Neither
+/// changes how many rows a poll card occupies.
+#[derive(Debug, Default)]
+pub struct PollUi {
+    pub names: HashMap<Arc<str>, String>,
+    pub pending: HashMap<Arc<str>, BTreeSet<usize>>,
 }
 
 #[derive(Clone, Debug)]
@@ -295,6 +321,8 @@ pub struct MessageLayoutCache {
     /// history. When this matches the active `frame_token`, the cache is known
     /// to be valid for the current frame without re-hashing.
     validated_token: Option<u64>,
+    /// Voter names and pending poll selections, applied at render time.
+    pub poll_ui: PollUi,
 }
 
 impl MessageLayoutCache {
@@ -328,6 +356,7 @@ pub struct MessageListRender {
     pub lines: Vec<Line<'static>>,
     pub media_hits: Vec<MediaHit>,
     pub message_hits: Vec<MessageHit>,
+    pub poll_hits: Vec<PollHit>,
     pub total_lines: usize,
     pub link_preview_requests: Vec<LinkPreviewRequest>,
     pub media_preview_requests: Vec<MediaPreviewRequest>,
@@ -369,6 +398,8 @@ pub fn build_thread_message_card_lines(
         media_cache,
         content_width,
         media_hits: &mut media_hits,
+        poll_ui: &PollUi::default(),
+        poll_hits: &mut Vec::new(),
         theme,
         previous_sender: None,
         reply_previews: &reply_previews,
@@ -545,6 +576,8 @@ pub fn build_message_lines_with_presentation(
         media_cache,
         content_width,
         media_hits: &mut media_hits,
+        poll_ui: &PollUi::default(),
+        poll_hits: &mut Vec::new(),
         theme,
         previous_sender: None,
         reply_previews: &reply_previews,
@@ -640,6 +673,7 @@ pub fn build_message_lines_with_presentation(
         lines: all_lines,
         media_hits,
         message_hits,
+        poll_hits: Vec::new(),
         total_lines,
         link_preview_requests,
         media_preview_requests,
@@ -715,12 +749,15 @@ fn build_message_lines_from_layout_cache(
     let mut all_lines = Vec::new();
     let mut media_hits = Vec::new();
     let mut message_hits = Vec::new();
+    let mut poll_hits = Vec::new();
     let mut link_preview_requests = Vec::new();
     let mut media_preview_requests = Vec::new();
     let mut context = MessageRenderContext {
         media_cache,
         content_width,
         media_hits: &mut media_hits,
+        poll_ui: &cache.poll_ui,
+        poll_hits: &mut poll_hits,
         theme,
         previous_sender: None,
         reply_previews: &cache.reply_previews,
@@ -810,6 +847,7 @@ fn build_message_lines_from_layout_cache(
         lines: all_lines,
         media_hits,
         message_hits,
+        poll_hits,
         total_lines,
         link_preview_requests,
         media_preview_requests,
@@ -1418,6 +1456,10 @@ struct MessageRenderContext<'a> {
     media_cache: &'a mut MediaPreviewCache,
     content_width: u16,
     media_hits: &'a mut Vec<MediaHit>,
+    /// Voter names and pending multi-choice selections for poll cards.
+    poll_ui: &'a PollUi,
+    /// Clickable poll rows recorded while rendering poll cards.
+    poll_hits: &'a mut Vec<PollHit>,
     theme: Theme,
     previous_sender: Option<Arc<str>>,
     reply_previews: &'a HashMap<Arc<str>, ReplyPreview>,
@@ -1947,12 +1989,7 @@ fn content_lines(
         Content::Cards(cards) => {
             card_collection_lines(cards, accent, context, start_line, is_from_me)
         }
-        Content::Poll(poll) => text_content_lines(
-            &poll_text(poll),
-            context.content_width,
-            accent,
-            context.presentation,
-        ),
+        Content::Poll(poll) => poll_card_lines(poll, accent, context, start_line, message_id),
         Content::Deleted => text_content_lines(
             "[deleted]",
             context.content_width,
@@ -1968,31 +2005,348 @@ fn content_lines(
     }
 }
 
-fn poll_text(poll: &chat_core::Poll) -> String {
-    let mut text = format!("POLL: {}", poll.question);
-    for (index, option) in poll.options.iter().enumerate() {
-        text.push('\n');
-        text.push_str(&format!("{}. {}", index + 1, option.label));
-        let votes = poll
-            .votes
+/// Sender id the app records for the local user's own poll vote.
+const LOCAL_POLL_SENDER: &str = "me";
+const POLL_CARD_MIN_WIDTH: usize = 36;
+const POLL_CARD_MAX_WIDTH: usize = 52;
+
+struct PollCardRow {
+    spans: Vec<Span<'static>>,
+    target: Option<PollHitTarget>,
+}
+
+fn poll_selectable(poll: &chat_core::Poll) -> usize {
+    poll.selectable_options_count.unwrap_or(1).max(1) as usize
+}
+
+fn poll_is_multi_choice(poll: &chat_core::Poll) -> bool {
+    poll.options.len() > 1 && poll_selectable(poll) != 1
+}
+
+fn poll_voter_count(poll: &chat_core::Poll) -> usize {
+    poll.votes
+        .iter()
+        .filter(|vote| !vote.options.is_empty())
+        .count()
+}
+
+fn poll_option_voters<'a>(
+    poll: &'a chat_core::Poll,
+    option: &chat_core::PollOption,
+) -> Vec<&'a chat_core::PollVote> {
+    poll.votes
+        .iter()
+        .filter(|vote| vote_selects(vote, option))
+        .collect()
+}
+
+/// Whether `vote` picks `option`. Votes recorded by older builds stored the
+/// option label instead of its hash id, so accept both.
+fn vote_selects(vote: &chat_core::PollVote, option: &chat_core::PollOption) -> bool {
+    vote.options
+        .iter()
+        .any(|selected| selected == &option.id || selected == &option.label)
+}
+
+fn poll_voter_label(sender: &str, names: &HashMap<Arc<str>, String>) -> String {
+    if sender == LOCAL_POLL_SENDER {
+        return "You".to_owned();
+    }
+    if let Some(name) = names.get(sender) {
+        let name = name.trim();
+        if !name.is_empty() && name != sender {
+            return name.to_owned();
+        }
+    }
+    let user = sender
+        .split('@')
+        .next()
+        .unwrap_or(sender)
+        .split(':')
+        .next()
+        .unwrap_or(sender);
+    // Unresolved voters (bare phone numbers or LIDs) show their trailing digits.
+    let tail: String = user
+        .chars()
+        .rev()
+        .take(4)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect();
+    format!("…{tail}")
+}
+
+fn poll_card_inner_width(poll: &chat_core::Poll, max_inner_width: usize) -> usize {
+    let widest_option = poll
+        .options
+        .iter()
+        .map(|option| UnicodeWidthStr::width(option.label.as_ref()) + 8)
+        .max()
+        .unwrap_or(0);
+    let question = UnicodeWidthStr::width(poll.question.as_ref()).min(POLL_CARD_MAX_WIDTH);
+    widest_option
+        .max(question)
+        .clamp(POLL_CARD_MIN_WIDTH, POLL_CARD_MAX_WIDTH)
+        .min(max_inner_width.max(1))
+}
+
+/// Builds the rows of a WhatsApp-style poll card: question, selection hint and
+/// vote total, then per option a marker + label + count row, a proportional
+/// bar and the voters' names. `ui` only changes cell contents (names, pending
+/// selection), never the row count, so line counting passes an empty one.
+fn poll_card_rows(
+    poll: &chat_core::Poll,
+    message_id: Option<&Arc<str>>,
+    inner_width: usize,
+    ui: &PollUi,
+    theme: Theme,
+) -> Vec<PollCardRow> {
+    let multi = poll_is_multi_choice(poll);
+    let voters = poll_voter_count(poll);
+    let local_vote: HashSet<&Arc<str>> = poll
+        .options
+        .iter()
+        .filter(|option| {
+            poll.votes
+                .iter()
+                .any(|vote| vote.sender.as_ref() == LOCAL_POLL_SENDER && vote_selects(vote, option))
+        })
+        .map(|option| &option.id)
+        .collect();
+    let pending = message_id.and_then(|id| ui.pending.get(id));
+    let is_chosen = |index: usize, option: &chat_core::PollOption| match pending {
+        Some(pending) if multi => pending.contains(&index),
+        _ => local_vote.contains(&option.id),
+    };
+    let pending_differs = pending.is_some_and(|pending| {
+        let voted = poll
+            .options
             .iter()
-            .filter(|vote| vote.options.iter().any(|selected| selected == &option.id))
-            .count();
-        if votes > 0 {
-            text.push_str(&format!("  ({votes})"));
-        }
+            .enumerate()
+            .filter(|(_, option)| local_vote.contains(&option.id))
+            .map(|(index, _)| index)
+            .collect::<BTreeSet<_>>();
+        *pending != voted
+    });
+
+    let mut rows = Vec::new();
+    for spans in wrap_markdown_text(&format!("**{}**", poll.question), inner_width) {
+        rows.push(PollCardRow {
+            spans,
+            target: None,
+        });
     }
-    if let Some(selectable) = poll.selectable_options_count
-        && selectable > 0
-    {
-        text.push('\n');
-        if selectable == 1 {
-            text.push_str("Choose one option");
+
+    let hint = match (multi, poll_selectable(poll)) {
+        (false, _) => "Select one".to_owned(),
+        (true, n) if n >= poll.options.len() => "Select one or more".to_owned(),
+        (true, n) => format!("Select up to {n}"),
+    };
+    let tally = match voters {
+        0 => "no votes yet".to_owned(),
+        1 => "1 vote".to_owned(),
+        n => format!("{n} votes"),
+    };
+    rows.push(PollCardRow {
+        spans: vec![Span::styled(format!("{hint} · {tally}"), theme.muted())],
+        target: None,
+    });
+
+    let bar_width = inner_width.saturating_sub(2).max(4);
+    for (index, option) in poll.options.iter().enumerate() {
+        let target = Some(PollHitTarget::Option(index));
+        let chosen = is_chosen(index, option);
+        let option_votes = poll_option_voters(poll, option);
+        let count = option_votes.len();
+        let marker = match (multi, chosen) {
+            (false, true) => "◉",
+            (false, false) => "○",
+            (true, true) => "☑",
+            (true, false) => "☐",
+        };
+        let marker_style = if chosen {
+            Style::default().fg(theme.accent)
         } else {
-            text.push_str(&format!("Choose up to {selectable} options"));
+            theme.muted()
+        };
+        let count_text = if count == 0 {
+            String::new()
+        } else {
+            count.to_string()
+        };
+        let label_room = inner_width
+            .saturating_sub(2 + UnicodeWidthStr::width(count_text.as_str()) + 1)
+            .max(1);
+        let label = truncate_to_width(option.label.as_ref(), label_room);
+        let padding = inner_width
+            .saturating_sub(2 + UnicodeWidthStr::width(label.as_str()))
+            .saturating_sub(UnicodeWidthStr::width(count_text.as_str()));
+        let label_style = if chosen {
+            Style::default().add_modifier(Modifier::BOLD)
+        } else {
+            Style::default()
+        };
+        rows.push(PollCardRow {
+            spans: vec![
+                Span::styled(format!("{marker} "), marker_style),
+                Span::styled(label, label_style),
+                Span::raw(" ".repeat(padding)),
+                Span::styled(count_text, theme.muted()),
+            ],
+            target,
+        });
+
+        let filled = if voters == 0 {
+            0
+        } else {
+            (count * bar_width).div_ceil(voters).min(bar_width)
+        };
+        let filled = if count > 0 { filled.max(1) } else { 0 };
+        let bar_style = if chosen {
+            Style::default().fg(theme.accent)
+        } else {
+            theme.muted()
+        };
+        rows.push(PollCardRow {
+            spans: vec![
+                Span::raw("  "),
+                Span::styled("▰".repeat(filled), bar_style),
+                Span::styled("▱".repeat(bar_width - filled), theme.muted()),
+            ],
+            target,
+        });
+
+        if count > 0 {
+            let names = option_votes
+                .iter()
+                .map(|vote| poll_voter_label(vote.sender.as_ref(), &ui.names))
+                .collect::<Vec<_>>();
+            let room = inner_width.saturating_sub(2).max(1);
+            rows.push(PollCardRow {
+                spans: vec![
+                    Span::raw("  "),
+                    Span::styled(poll_voter_summary(&names, room), theme.muted()),
+                ],
+                target,
+            });
         }
     }
-    text
+
+    if multi {
+        let label = if pending_differs {
+            "[ Submit vote ]"
+        } else {
+            "[ Click options, then submit ]"
+        };
+        let style = if pending_differs {
+            Style::default()
+                .fg(theme.accent)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            theme.muted()
+        };
+        rows.push(PollCardRow {
+            spans: vec![Span::styled(truncate_to_width(label, inner_width), style)],
+            target: Some(PollHitTarget::Submit),
+        });
+    }
+    rows
+}
+
+/// Comma-joined voter names that fit `room` cells, ending in "+N" when some
+/// are left out.
+fn poll_voter_summary(names: &[String], room: usize) -> String {
+    let mut shown = String::new();
+    for (index, name) in names.iter().enumerate() {
+        let remaining = names.len() - index - 1;
+        let candidate = if shown.is_empty() {
+            name.clone()
+        } else {
+            format!("{shown}, {name}")
+        };
+        let suffix_width = if remaining == 0 {
+            0
+        } else {
+            format!(" +{remaining}").len()
+        };
+        if UnicodeWidthStr::width(candidate.as_str()) + suffix_width > room {
+            if shown.is_empty() {
+                return truncate_to_width(name, room);
+            }
+            return format!("{shown} +{}", names.len() - index);
+        }
+        shown = candidate;
+    }
+    shown
+}
+
+fn poll_card_lines(
+    poll: &chat_core::Poll,
+    accent: Style,
+    context: &mut MessageRenderContext<'_>,
+    start_line: usize,
+    message_id: Option<&Arc<str>>,
+) -> Vec<Line<'static>> {
+    let bubbles = context.presentation == ConversationPresentation::Bubbles;
+    let max_inner = if bubbles {
+        bubble_inner_width(context.content_width)
+    } else {
+        flat_text_width(context.content_width)
+    };
+    let inner_width = poll_card_inner_width(poll, max_inner);
+    let rows = poll_card_rows(
+        poll,
+        message_id,
+        inner_width,
+        context.poll_ui,
+        context.theme,
+    );
+    let first_row_line = start_line + usize::from(bubbles);
+    let mut lines = Vec::with_capacity(rows.len() + 2);
+    if bubbles {
+        lines.push(bubble_border_line('╭', '─', '╮', inner_width, accent));
+    }
+    for (index, row) in rows.into_iter().enumerate() {
+        if let (Some(target), Some(message_id), true) = (row.target, message_id, bubbles) {
+            context.poll_hits.push(PollHit {
+                line: first_row_line + index,
+                message_id: message_id.clone(),
+                target,
+            });
+        }
+        lines.push(if bubbles {
+            bubble_text_line(row.spans, inner_width, accent)
+        } else {
+            Line::from(row.spans)
+        });
+    }
+    if bubbles {
+        lines.push(bubble_border_line('╰', '─', '╯', inner_width, accent));
+    }
+    lines
+}
+
+fn poll_card_line_count(
+    poll: &chat_core::Poll,
+    content_width: u16,
+    presentation: ConversationPresentation,
+) -> usize {
+    let bubbles = presentation == ConversationPresentation::Bubbles;
+    let max_inner = if bubbles {
+        bubble_inner_width(content_width)
+    } else {
+        flat_text_width(content_width)
+    };
+    let inner_width = poll_card_inner_width(poll, max_inner);
+    let rows = poll_card_rows(
+        poll,
+        None,
+        inner_width,
+        &PollUi::default(),
+        Theme::default(),
+    );
+    rows.len() + if bubbles { 2 } else { 0 }
 }
 
 fn text_with_link_preview_lines(
@@ -5126,7 +5480,6 @@ fn reply_preview(message: &Message) -> ReplyPreview {
 fn reply_inline_text(content: &Content) -> Option<String> {
     match content {
         Content::Text(text) if first_url_in_text(text).is_none() => Some(text.to_string()),
-        Content::Poll(poll) => Some(poll_text(poll)),
         Content::Deleted => Some("[deleted]".to_owned()),
         Content::Unsupported(kind) => Some(format!("[unsupported: {kind}]")),
         _ => None,
@@ -5379,9 +5732,7 @@ fn content_lines_len(
             text_with_link_preview_line_count(text, content_width, link_metadata, presentation)
         }
         Content::Deleted => text_content_line_count("[deleted]", content_width, presentation),
-        Content::Poll(poll) => {
-            text_content_line_count(&poll_text(poll), content_width, presentation)
-        }
+        Content::Poll(poll) => poll_card_line_count(poll, content_width, presentation),
         Content::Image(media) | Content::Sticker(media) => {
             media_card_line_count(media, content_width, presentation, true)
         }
@@ -7050,6 +7401,8 @@ mod tests {
             content_width: 90,
             media_cache: &mut cache,
             media_hits: &mut media_hits,
+            poll_ui: &PollUi::default(),
+            poll_hits: &mut Vec::new(),
             link_metadata: &link_metadata,
             link_preview_requests: &mut link_preview_requests,
             media_preview_requests: &mut media_preview_requests,
@@ -7114,6 +7467,8 @@ mod tests {
             content_width: 90,
             media_cache: &mut cache,
             media_hits: &mut media_hits,
+            poll_ui: &PollUi::default(),
+            poll_hits: &mut Vec::new(),
             link_metadata: &link_metadata,
             link_preview_requests: &mut link_preview_requests,
             media_preview_requests: &mut media_preview_requests,
@@ -7177,6 +7532,8 @@ mod tests {
             content_width: 90,
             media_cache: &mut cache,
             media_hits: &mut media_hits,
+            poll_ui: &PollUi::default(),
+            poll_hits: &mut Vec::new(),
             link_metadata: &link_metadata,
             link_preview_requests: &mut link_preview_requests,
             media_preview_requests: &mut media_preview_requests,
@@ -7252,6 +7609,8 @@ mod tests {
             content_width: 90,
             media_cache: cache,
             media_hits,
+            poll_ui: Box::leak(Box::default()),
+            poll_hits: Box::leak(Box::default()),
             link_metadata,
             link_preview_requests,
             media_preview_requests,
@@ -7411,6 +7770,8 @@ mod tests {
             content_width: 90,
             media_cache: &mut cache,
             media_hits: &mut media_hits,
+            poll_ui: &PollUi::default(),
+            poll_hits: &mut Vec::new(),
             link_metadata: &link_metadata,
             link_preview_requests: &mut link_preview_requests,
             media_preview_requests: &mut media_preview_requests,
@@ -7457,6 +7818,8 @@ mod tests {
             content_width: 90,
             media_cache: &mut cache,
             media_hits: &mut media_hits,
+            poll_ui: &PollUi::default(),
+            poll_hits: &mut Vec::new(),
             link_metadata: &link_metadata,
             link_preview_requests: &mut link_preview_requests,
             media_preview_requests: &mut media_preview_requests,
@@ -8075,6 +8438,148 @@ mod tests {
         );
     }
 
+    fn poll_fixture(selectable: u32, votes: Vec<chat_core::PollVote>) -> Message {
+        let account = arc_str("whatsapp:main");
+        let chat_id = arc_str("120363414997735630@g.us");
+        let mut message = text_message(
+            "poll-1",
+            &chat_id,
+            &account,
+            sender("40723788456@s.whatsapp.net", "Ana"),
+            "",
+            10,
+            0,
+            false,
+        );
+        message.content = Content::Poll(chat_core::Poll {
+            question: arc_str("Ce facem sambata?"),
+            options: ["Munte", "Mare", "Acasa"]
+                .iter()
+                .map(|label| chat_core::PollOption {
+                    id: arc_str(&format!("id-{label}")),
+                    label: arc_str(label),
+                })
+                .collect(),
+            selectable_options_count: Some(selectable),
+            votes,
+        });
+        message
+    }
+
+    fn poll_vote(sender: &str, option: &str) -> chat_core::PollVote {
+        chat_core::PollVote {
+            sender: arc_str(sender),
+            options: vec![arc_str(&format!("id-{option}"))],
+            timestamp: None,
+        }
+    }
+
+    fn render_poll(message: Message, ui: PollUi) -> (MessageListRender, Vec<String>, usize) {
+        let mut cache = MessageLayoutCache {
+            poll_ui: ui,
+            ..Default::default()
+        };
+        let mut media = MediaPreviewCache::default();
+        let messages = [message];
+        let render = build_message_lines_with_cache(
+            &messages,
+            80,
+            0,
+            80,
+            None,
+            &HashSet::new(),
+            &HashMap::new(),
+            &mut media,
+            &LinkMetadataCache::default(),
+            0,
+            &mut cache,
+            Theme::default(),
+            ConversationPresentation::Bubbles,
+        );
+        let text = render
+            .lines
+            .iter()
+            .map(|line| {
+                line.spans
+                    .iter()
+                    .map(|span| span.content.as_ref())
+                    .collect()
+            })
+            .collect::<Vec<String>>();
+        let total = render.total_lines;
+        (render, text, total)
+    }
+
+    #[test]
+    fn poll_card_shows_status_voters_and_matches_line_count() {
+        let mut ui = PollUi::default();
+        ui.names
+            .insert(arc_str("40711111111@s.whatsapp.net"), "Maria".to_owned());
+        let (render, text, total) = render_poll(
+            poll_fixture(
+                1,
+                vec![
+                    poll_vote("40711111111@s.whatsapp.net", "Munte"),
+                    poll_vote("me", "Munte"),
+                    poll_vote("40722222222@s.whatsapp.net", "Mare"),
+                ],
+            ),
+            ui,
+        );
+        let joined = text.join("\n");
+        assert!(joined.contains("Select one · 3 votes"), "{joined}");
+        assert!(
+            joined.contains("Maria, You"),
+            "voter names listed: {joined}"
+        );
+        assert!(joined.contains("◉ Munte"), "own vote is marked: {joined}");
+        assert!(
+            joined.contains("○ Acasa"),
+            "unvoted option is open: {joined}"
+        );
+        assert!(
+            !joined.contains("Submit vote"),
+            "single choice has no submit row"
+        );
+        // The drawn rows (minus the trailing spacer) match the counted layout.
+        assert_eq!(render.lines.len(), total, "{joined}");
+        let option_hits = render
+            .poll_hits
+            .iter()
+            .filter(|hit| matches!(hit.target, PollHitTarget::Option(_)))
+            .count();
+        assert!(
+            option_hits >= 6,
+            "label+bar rows are clickable: {option_hits}"
+        );
+    }
+
+    #[test]
+    fn multi_choice_poll_card_offers_submit_and_shows_pending_selection() {
+        let mut ui = PollUi::default();
+        ui.pending
+            .insert(arc_str("poll-1"), std::collections::BTreeSet::from([0, 2]));
+        let (render, text, total) = render_poll(poll_fixture(3, Vec::new()), ui);
+        let joined = text.join("\n");
+        assert!(
+            joined.contains("Select one or more · no votes yet"),
+            "{joined}"
+        );
+        assert!(
+            joined.contains("☑ Munte") && joined.contains("☑ Acasa"),
+            "{joined}"
+        );
+        assert!(joined.contains("☐ Mare"), "{joined}");
+        assert!(joined.contains("[ Submit vote ]"), "{joined}");
+        assert_eq!(render.lines.len(), total, "{joined}");
+        assert!(
+            render
+                .poll_hits
+                .iter()
+                .any(|hit| hit.target == PollHitTarget::Submit)
+        );
+    }
+
     fn rendered_line_containing(lines: &[Line<'static>], needle: &str) -> String {
         lines
             .iter()
@@ -8162,6 +8667,8 @@ mod tests {
             content_width: 90,
             media_cache: cache,
             media_hits: &mut media_hits,
+            poll_ui: &PollUi::default(),
+            poll_hits: &mut Vec::new(),
             link_metadata: &link_metadata,
             link_preview_requests: &mut link_preview_requests,
             media_preview_requests: &mut media_preview_requests,
@@ -8306,6 +8813,8 @@ mod tests {
             content_width: 90,
             media_cache: cache,
             media_hits: &mut media_hits,
+            poll_ui: &PollUi::default(),
+            poll_hits: &mut Vec::new(),
             link_metadata: &link_metadata,
             link_preview_requests: &mut link_preview_requests,
             media_preview_requests: &mut media_preview_requests,

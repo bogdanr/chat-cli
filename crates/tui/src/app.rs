@@ -15,13 +15,6 @@ use crate::{
     widgets::{chat_list, message_list, padded_title},
 };
 use anyhow::{Context, Result, anyhow, bail};
-use arboard::Clipboard;
-#[cfg(all(
-    not(test),
-    unix,
-    not(any(target_os = "macos", target_os = "android", target_os = "emscripten"))
-))]
-use arboard::SetExtLinux;
 use chat_core::{
     Account, AccountNoticeSeverity, AuthChallenge, AuthSubmission, AuthSubmissionMode, Card,
     CardKind, Chat, ChatDetails, ChatId, ChatKind, ChatMember, ChatMembership, ContactProfile,
@@ -2214,7 +2207,7 @@ impl SettingsItem {
                 "Limit notifications to direct messages and mentions, or allow them for all messages. Group and channel messages without a mention are suppressed when limited. Has no effect while notifications are off."
             }
             Self::VoiceSummaries => {
-                "Speak a short summary of each delivered notification through the external fono voice assistant (requires the fono command). Fono summarizes who wants what in one or two sentences; raw message content is never read aloud."
+                "Speak a short summary of each delivered notification through the external fono voice assistant (offers to install fono when it is missing; also toggled by the speaker in the status bar). Fono summarizes who wants what in one or two sentences; raw message content is never read aloud."
             }
             Self::SuppressLowIntent => {
                 "Keep low-intent interactions quiet: a bare shared link with no message body, or a pure link preview. These raise no notification while on, and are never voice-summarized regardless. Reactions are always quiet."
@@ -2495,6 +2488,12 @@ fn next_chat_inbox_style(style: ChatInboxStyle) -> ChatInboxStyle {
     }
 }
 
+/// The "install fono" dialog. `program` is the command that was not found.
+#[derive(Clone, Debug)]
+struct FonoInstallPrompt {
+    program: String,
+}
+
 #[derive(Clone, Debug)]
 struct AccountSetupOverlay {
     selected_provider: usize,
@@ -2675,6 +2674,9 @@ pub struct AppState {
     help_overlay: Option<HelpOverlay>,
     auth_overlay: Option<AuthOverlay>,
     account_setup: Option<AccountSetupOverlay>,
+    /// Dialog offering to install fono, shown when voice summaries are
+    /// switched on while the fono command is missing.
+    fono_install_prompt: Option<FonoInstallPrompt>,
     slack_setup: Option<SlackSetupOverlay>,
     clickup_setup: Option<ClickUpSetupOverlay>,
     // Slack provider whose browser OAuth login was dispatched as a background
@@ -2710,6 +2712,13 @@ pub struct AppState {
     pending_attachments: Vec<PendingAttachment>,
     /// Clickable "+ Attach" button on the compose border (last draw).
     compose_attach_button: Option<Rect>,
+    /// Text area of the main compose editor (last draw), for click-to-place-cursor.
+    compose_editor_area: Rect,
+    /// Grouped (one row per person) view of the Status chat; rebuilt by
+    /// `apply_message_filter`.
+    status_view: Vec<Message>,
+    /// People whose Status updates are expanded in the grouped view.
+    status_expanded: HashSet<Arc<str>>,
     /// Clickable formatting buttons shown on the compose border while text is
     /// selected (last draw).
     compose_format_buttons: Vec<(ComposeFormat, Rect)>,
@@ -2811,6 +2820,7 @@ impl Default for AppState {
             help_overlay: None,
             auth_overlay: None,
             account_setup: None,
+            fono_install_prompt: None,
             slack_setup: None,
             clickup_setup: None,
             pending_slack_setup_load: None,
@@ -2831,6 +2841,9 @@ impl Default for AppState {
             pending_edits: HashSet::new(),
             pending_attachments: Vec::new(),
             compose_attach_button: None,
+            compose_editor_area: Rect::default(),
+            status_view: Vec::new(),
+            status_expanded: HashSet::new(),
             compose_format_buttons: Vec::new(),
             compose_tray_hits: Vec::new(),
             file_picker: None,
@@ -3020,6 +3033,10 @@ impl AppState {
         self.account_setup.is_some()
     }
 
+    pub fn fono_install_prompt_open(&self) -> bool {
+        self.fono_install_prompt.is_some()
+    }
+
     pub fn auth_overlay_open(&self) -> bool {
         self.auth_overlay.is_some()
     }
@@ -3119,6 +3136,11 @@ pub struct App {
     /// loop schedules the next frame relative to it.
     last_animation_draw: Option<Instant>,
     pending_media_downloads: HashSet<Arc<str>>,
+    /// Status media waiting for a free download slot (see
+    /// `STATUS_MEDIA_DOWNLOADS_IN_FLIGHT`).
+    status_media_backlog: std::collections::VecDeque<chat_core::Media>,
+    /// Status media already requested once; never re-queued automatically.
+    status_media_attempted: HashSet<Arc<str>>,
     media_download_tx: mpsc::UnboundedSender<MediaDownloadResult>,
     media_download_rx: mpsc::UnboundedReceiver<MediaDownloadResult>,
     forward_send_tx: mpsc::UnboundedSender<ForwardSendResult>,
@@ -3184,6 +3206,9 @@ pub struct App {
     voice_summary_command: Vec<String>,
     voice_summary_tx: mpsc::UnboundedSender<VoiceSummaryOutcome>,
     voice_summary_rx: mpsc::UnboundedReceiver<VoiceSummaryOutcome>,
+    /// Set when the user confirmed the install dialog. The run loop takes it
+    /// and hands the terminal to the installer between frames.
+    pending_fono_install: bool,
     file_picker_tx: mpsc::UnboundedSender<FilePickerResult>,
     file_picker_rx: mpsc::UnboundedReceiver<FilePickerResult>,
     media_open_tx: mpsc::UnboundedSender<MediaOpenResult>,
@@ -3328,6 +3353,8 @@ impl App {
             animation_epoch: Instant::now(),
             last_animation_draw: None,
             pending_media_downloads: HashSet::new(),
+            status_media_backlog: std::collections::VecDeque::new(),
+            status_media_attempted: HashSet::new(),
             media_download_tx,
             media_download_rx,
             forward_send_tx,
@@ -3385,6 +3412,7 @@ impl App {
             voice_summary_command: voice_summary::default_command(),
             voice_summary_tx,
             voice_summary_rx,
+            pending_fono_install: false,
             file_picker_tx,
             file_picker_rx,
             media_open_tx,
@@ -5083,6 +5111,7 @@ impl App {
             app.draw_compose_emoticon_picker(frame, area);
             app.draw_compose_mention_picker(frame, area);
             app.draw_poll_vote_picker(frame, area);
+            app.draw_fono_install_prompt(frame, area);
         });
         self.log_slow_perf_duration(
             "draw.total",
@@ -5886,6 +5915,7 @@ impl App {
 
             areas[area_index]
         };
+        self.state.compose_editor_area = editor_area;
         self.render_wrapped_compose(
             frame,
             editor_area,
@@ -7497,8 +7527,12 @@ impl App {
             ));
         }
 
-        let activity_spans = self.network_activity_status_spans(area.width as usize);
-        if activity_spans.is_empty() {
+        // The voice toggle owns the far-right cells (see `voice_toggle_rect`);
+        // network activity sits just left of it.
+        let voice_width = voice_toggle_width(area.width);
+        let activity_spans =
+            self.network_activity_status_spans((area.width.saturating_sub(voice_width)) as usize);
+        if activity_spans.is_empty() && voice_width == 0 {
             let paragraph = Paragraph::new(Line::from(spans)).style(self.theme.status_bar());
             frame.render_widget(paragraph, area);
             return;
@@ -7510,12 +7544,137 @@ impl App {
             .constraints([
                 Constraint::Min(0),
                 Constraint::Length(activity_width.min(u16::MAX as usize) as u16),
+                Constraint::Length(voice_width),
             ])
             .split(area);
         let left = Paragraph::new(Line::from(spans)).style(self.theme.status_bar());
         frame.render_widget(left, chunks[0]);
         let right = Paragraph::new(Line::from(activity_spans)).style(self.theme.status_bar());
         frame.render_widget(right, chunks[1]);
+        if voice_width > 0 {
+            let (icon, style) = if self.settings.voice_summaries {
+                (VOICE_TOGGLE_ON, self.theme.status_bar())
+            } else {
+                (VOICE_TOGGLE_OFF, self.theme.muted())
+            };
+            let voice = Paragraph::new(Line::from(Span::styled(icon, style)))
+                .style(self.theme.status_bar());
+            frame.render_widget(voice, chunks[2]);
+        }
+    }
+
+    /// Clickable cells of the status-bar voice toggle, when it is shown.
+    fn voice_toggle_rect(&self) -> Option<Rect> {
+        let area = self.state.frame_area;
+        let width = voice_toggle_width(area.width);
+        (width > 0 && area.height > 0).then(|| {
+            Rect::new(
+                area.x.saturating_add(area.width.saturating_sub(width)),
+                area.y.saturating_add(area.height.saturating_sub(1)),
+                width,
+                1,
+            )
+        })
+    }
+
+    fn fono_install_prompt_rect(&self, area: Rect) -> Rect {
+        let width = 66.min(area.width.saturating_sub(2).max(1));
+        let height = 13.min(area.height.saturating_sub(2).max(1));
+        centered_fixed_rect(area, width, height)
+    }
+
+    /// Button cells on the dialog's last inner row: the primary button
+    /// (Install, or Close where the installer cannot run) and Cancel.
+    fn fono_install_button_rects(&self, area: Rect) -> (Rect, Option<Rect>) {
+        let modal = self.fono_install_prompt_rect(area);
+        let row = modal.y.saturating_add(modal.height.saturating_sub(2));
+        let x = modal.x.saturating_add(2);
+        if !voice_summary::install_supported() {
+            return (Rect::new(x, row, FONO_CLOSE_BUTTON.len() as u16, 1), None);
+        }
+        let primary = Rect::new(x, row, FONO_INSTALL_BUTTON.len() as u16, 1);
+        let cancel = Rect::new(
+            primary.x.saturating_add(primary.width).saturating_add(2),
+            row,
+            FONO_CANCEL_BUTTON.len() as u16,
+            1,
+        );
+        (primary, Some(cancel))
+    }
+
+    fn draw_fono_install_prompt(&self, frame: &mut Frame<'_>, area: Rect) {
+        let Some(prompt) = &self.state.fono_install_prompt else {
+            return;
+        };
+        if area.width < 40 || area.height < 10 {
+            return;
+        }
+
+        let modal = self.fono_install_prompt_rect(area);
+        let mut lines = vec![
+            Line::from(Span::styled(
+                "Fono is not installed",
+                self.theme.pane_title(),
+            )),
+            Line::from(Span::styled(
+                format!(
+                    "Voice summaries are spoken by fono, a local voice assistant, but the `{}` command was not found.",
+                    prompt.program
+                ),
+                self.theme.muted(),
+            )),
+            Line::from(""),
+        ];
+        if voice_summary::install_supported() {
+            lines.push(Line::from(Span::styled(
+                format!("  {}", voice_summary::INSTALL_COMMAND),
+                self.theme.status_bar(),
+            )));
+            lines.push(Line::from(""));
+            lines.push(Line::from(Span::styled(
+                "Install runs this command here: chat-cli steps aside while it asks for sudo and opens fono's setup wizard, then comes back with voice summaries on.",
+                self.theme.muted(),
+            )));
+        } else {
+            lines.push(Line::from(Span::styled(
+                format!("  {}", voice_summary::INSTALL_URL),
+                self.theme.status_bar(),
+            )));
+            lines.push(Line::from(""));
+            lines.push(Line::from(Span::styled(
+                "Download fono from the link above and run `fono install`, then click the speaker again.",
+                self.theme.muted(),
+            )));
+        }
+
+        let block = Block::default()
+            .title(padded_title("Voice summaries"))
+            .borders(Borders::ALL)
+            .border_style(self.theme.overlay_border());
+        frame.render_widget(Clear, modal);
+        frame.render_widget(
+            Paragraph::new(lines)
+                .block(block)
+                .wrap(Wrap { trim: false }),
+            modal,
+        );
+
+        let (primary, cancel) = self.fono_install_button_rects(area);
+        let primary_label = if cancel.is_some() {
+            FONO_INSTALL_BUTTON
+        } else {
+            FONO_CLOSE_BUTTON
+        };
+        frame.render_widget(
+            Paragraph::new(Span::styled(primary_label, self.theme.status_key())),
+            primary,
+        );
+        if let Some(cancel) = cancel {
+            frame.render_widget(
+                Paragraph::new(Span::styled(FONO_CANCEL_BUTTON, self.theme.status_bar())),
+                cancel,
+            );
+        }
     }
 
     fn selected_thread_status_hint(&self) -> Option<Span<'static>> {
@@ -7547,6 +7706,18 @@ impl App {
 
     fn status_hints(&self) -> Vec<Span<'static>> {
         let hint = |value: &'static str| Span::styled(value, self.theme.status_bar());
+
+        if self.state.fono_install_prompt.is_some() {
+            return if voice_summary::install_supported() {
+                vec![
+                    hint("Install fono"),
+                    hint("Enter installs"),
+                    hint("Esc cancels"),
+                ]
+            } else {
+                vec![hint("Install fono"), hint("Enter or Esc closes")]
+            };
+        }
 
         if self.state.help_overlay.is_some() {
             return vec![
@@ -8187,7 +8358,7 @@ impl App {
             let checked = picker.selected_options.contains(&index);
             let marker = if checked { "[x]" } else { "[ ]" };
             let prefix = if under_cursor { "›" } else { " " };
-            let votes = poll_vote_count(poll, &option.id);
+            let votes = poll_vote_count(poll, option);
             let label = format!("{prefix} {marker} {} ({votes})", option.label);
             let style = if under_cursor {
                 self.theme.status_key()
@@ -11137,6 +11308,15 @@ impl App {
             return Ok(false);
         }
 
+        if self.state.fono_install_prompt.is_some() {
+            match key.code {
+                KeyCode::Enter | KeyCode::Char('y' | 'Y') => self.confirm_fono_install_prompt(),
+                KeyCode::Esc | KeyCode::Char('n' | 'N' | 'q') => self.cancel_fono_install_prompt(),
+                _ => {}
+            }
+            return Ok(false);
+        }
+
         if is_ctrl_char(key, 'x') {
             self.toggle_image_preview_mode().await?;
             return Ok(false);
@@ -11865,6 +12045,16 @@ impl App {
             self.toggle_archive_for_current_accounts();
             return Ok(());
         }
+        if item == SettingsItem::VoiceSummaries {
+            // Same gate as the status-bar speaker: never switch on a voice
+            // that cannot speak. The install dialog replaces the settings
+            // overlay so only one modal owns input.
+            self.toggle_voice_summaries().await?;
+            if self.state.fono_install_prompt.is_some() {
+                self.state.settings_overlay = None;
+            }
+            return Ok(());
+        }
 
         let reorganize_chats = item.apply(&mut self.settings);
         self.theme = Theme::from_preset(self.settings.ui_theme);
@@ -12109,6 +12299,24 @@ impl App {
     }
 
     async fn handle_mouse(&mut self, mouse: MouseEvent) -> Result<bool> {
+        // The install dialog is modal and drawn on top of everything.
+        if self.state.fono_install_prompt.is_some() {
+            if matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left)) {
+                let area = self.state.frame_area;
+                let (primary, cancel) = self.fono_install_button_rects(area);
+                let on_cancel =
+                    cancel.is_some_and(|cancel| rect_contains(cancel, mouse.column, mouse.row));
+                if rect_contains(primary, mouse.column, mouse.row) {
+                    self.confirm_fono_install_prompt();
+                } else if on_cancel
+                    || !rect_contains(self.fono_install_prompt_rect(area), mouse.column, mouse.row)
+                {
+                    self.cancel_fono_install_prompt();
+                }
+            }
+            return Ok(false);
+        }
+
         // The member profile popup owns the mouse (including scrollbar tracks
         // of panes beneath it) unless the image viewer is open on top of it.
         if self.state.members_ui.popup.is_some() && self.state.image_viewer.is_none() {
@@ -12298,6 +12506,15 @@ impl App {
                 }
                 _ => {}
             }
+            return Ok(false);
+        }
+
+        if matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left))
+            && self
+                .voice_toggle_rect()
+                .is_some_and(|rect| rect_contains(rect, mouse.column, mouse.row))
+        {
+            self.toggle_voice_summaries().await?;
             return Ok(false);
         }
 
@@ -12507,6 +12724,7 @@ impl App {
         } else if self.state.settings_overlay.is_some() {
             Some(ScrollbarTarget::Settings)
         } else if self.state.image_viewer.is_some()
+            || self.state.fono_install_prompt.is_some()
             || self.state.auth_overlay.is_some()
             || self.state.action_menu.is_some()
             || self.state.forward_picker.is_some()
@@ -12922,6 +13140,7 @@ impl App {
         const MAX_PASTE_CHARS: usize = 64 * 1024;
         let text: String = text.chars().take(MAX_PASTE_CHARS).collect();
         let overlay_open = self.state.account_switcher.is_some()
+            || self.state.fono_install_prompt.is_some()
             || self.state.threads_inbox.is_some()
             || self.state.account_setup.is_some()
             || self.state.settings_overlay.is_some()
@@ -13040,6 +13259,10 @@ impl App {
                 false
             }
             FocusPane::Compose => {
+                if self.place_compose_cursor_at(mouse.column, mouse.row) {
+                    self.state.compose_mention_picker = None;
+                    self.state.compose_emoticon_picker = None;
+                }
                 self.state.status = "compose focused".to_owned();
                 false
             }
@@ -13931,6 +14154,33 @@ impl App {
         let modified = self.state.compose.input(input);
         self.state.sync_compose_cache();
         modified
+    }
+
+    /// Moves the compose cursor to the clicked cell (clearing any selection).
+    /// Returns true when the click landed inside the editor text area.
+    fn place_compose_cursor_at(&mut self, column: u16, row: u16) -> bool {
+        let area = self.state.compose_editor_area;
+        if area.is_empty() || !rect_contains(area, column, row) {
+            return false;
+        }
+        let width = area.width.max(1) as usize;
+        let lines = self.state.compose.lines();
+        let (_, (cursor_row, _)) =
+            compose_wrapped_layout(lines, self.state.compose.cursor(), width);
+        let visible_rows = area.height.max(1) as usize;
+        let first_visible = (cursor_row + 1).saturating_sub(visible_rows);
+        let display_row = first_visible + (row - area.y) as usize;
+        let display_col = (column - area.x) as usize;
+        let (line, col) = compose_position_at_display(lines, width, display_row, display_col);
+        self.state.compose.cancel_selection();
+        self.state
+            .compose
+            .move_cursor(ratatui_textarea::CursorMove::Jump(
+                u16::try_from(line).unwrap_or(u16::MAX),
+                u16::try_from(col).unwrap_or(u16::MAX),
+            ));
+        self.state.sync_compose_cache();
+        true
     }
 
     fn compose_has_selection(&self) -> bool {
@@ -15705,6 +15955,7 @@ impl App {
             changed = true;
         }
         if changed {
+            self.pump_status_media_backlog();
             self.log_slow_perf_duration(
                 "media_download.drain",
                 drain_started,
@@ -15848,9 +16099,78 @@ impl App {
             .position(|index| self.message_source()[*index].id == *selected)
     }
 
+    /// The Status chat shows one collapsible row per person unless a text
+    /// filter is active.
+    fn status_grouping_active(&self) -> bool {
+        !self.message_filter_active()
+            && self
+                .state
+                .selected_chat()
+                .is_some_and(is_whatsapp_status_chat)
+    }
+
+    fn rebuild_status_view(&mut self) {
+        self.state.status_view = if self.status_grouping_active() {
+            group_status_messages(
+                &self.state.messages,
+                &self.state.status_expanded,
+                &self.unread_message_ids(),
+            )
+        } else {
+            Vec::new()
+        };
+    }
+
+    /// Enter on a person's row in the Status view: toggles expansion and, on
+    /// expand, queues that person's undelivered media (bounded concurrency).
+    fn toggle_status_group(&mut self, key: Arc<str>) {
+        if !self.state.status_expanded.remove(&key) {
+            self.state.status_expanded.insert(key.clone());
+            let pending: Vec<chat_core::Media> = self
+                .state
+                .messages
+                .iter()
+                .filter(|message| status_group_key(message) == key)
+                .filter_map(|message| message_media(&message.content))
+                .filter(|media| !media.local_path.as_ref().is_some_and(|path| path.exists()))
+                .filter(|media| self.status_media_attempted.insert(media.id.clone()))
+                .cloned()
+                .collect();
+            self.status_media_backlog.extend(pending);
+            self.pump_status_media_backlog();
+        }
+        let name = self
+            .state
+            .messages
+            .iter()
+            .rev()
+            .find(|message| status_group_key(message) == key)
+            .map(status_group_name)
+            .unwrap_or_else(|| "updates".to_owned());
+        self.state.status = if self.state.status_expanded.contains(&key) {
+            format!("showing {name}")
+        } else {
+            format!("collapsed {name}")
+        };
+        self.rebuild_status_view();
+        self.clear_message_layout_cache();
+        self.state.selected_message_id = Some(status_group_id(&key));
+    }
+
+    fn pump_status_media_backlog(&mut self) {
+        while self.pending_media_downloads.len() < STATUS_MEDIA_DOWNLOADS_IN_FLIGHT {
+            let Some(media) = self.status_media_backlog.pop_front() else {
+                break;
+            };
+            self.start_media_download(media);
+        }
+    }
+
     fn message_source(&self) -> &[Message] {
         if self.message_filter_active() {
             &self.state.filtered_messages
+        } else if self.status_grouping_active() {
+            &self.state.status_view
         } else {
             &self.state.messages
         }
@@ -15996,6 +16316,12 @@ impl App {
 
     fn open_action_menu(&mut self) {
         if let Some(message_id) = self.state.selected_message_id.clone() {
+            if self.status_grouping_active()
+                && let Some(key) = status_group_key_from_id(&message_id)
+            {
+                self.toggle_status_group(key);
+                return;
+            }
             let Some(message) = self.message_by_id(&message_id) else {
                 self.state.status = "selected message was not found".to_owned();
                 return;
@@ -16787,7 +17113,7 @@ impl App {
             return;
         }
 
-        match Clipboard::new().and_then(|mut clipboard| clipboard.set_text(text.clone())) {
+        match crate::clipboard::copy_text(&text) {
             Ok(()) => self.state.status = "copied message text".to_owned(),
             Err(error) => {
                 self.state.status = format!("clipboard unavailable; text: {text} ({error})");
@@ -17636,6 +17962,85 @@ impl App {
                 pending.account, pending.chat_id, pending.message_id, pending.message_count
             ),
         );
+    }
+
+    /// Flip voice summaries from the status-bar speaker or the settings
+    /// list. Switching on first checks that the fono command exists: when it
+    /// does the setting takes effect immediately, otherwise the install
+    /// dialog opens and the setting stays off.
+    async fn toggle_voice_summaries(&mut self) -> Result<()> {
+        if !self.settings.voice_summaries {
+            let program = self
+                .voice_summary_command
+                .first()
+                .cloned()
+                .unwrap_or_default();
+            let probe_started = Instant::now();
+            let available = voice_summary::command_available(&program);
+            self.log_perf_duration(
+                "voice_summary.probe",
+                probe_started,
+                format!("program={program} available={available}"),
+            );
+            if !available {
+                self.state.fono_install_prompt = Some(FonoInstallPrompt { program });
+                self.state.status = "fono is not installed".to_owned();
+                return Ok(());
+            }
+        }
+        self.set_voice_summaries(!self.settings.voice_summaries)
+            .await
+    }
+
+    async fn set_voice_summaries(&mut self, enabled: bool) -> Result<()> {
+        self.settings.voice_summaries = enabled;
+        self.store.save_app_settings(&self.settings).await?;
+        self.state.status = format!("Voice summaries: {}", if enabled { "on" } else { "off" });
+        Ok(())
+    }
+
+    fn cancel_fono_install_prompt(&mut self) {
+        self.state.fono_install_prompt = None;
+        self.state.status = "voice summaries stay off".to_owned();
+    }
+
+    /// Confirming only records the request: the run loop owns the terminal,
+    /// so it performs the hand-off to the installer between frames.
+    fn confirm_fono_install_prompt(&mut self) {
+        self.state.fono_install_prompt = None;
+        if voice_summary::install_supported() {
+            self.pending_fono_install = true;
+            self.state.status = "starting the fono installer…".to_owned();
+        } else {
+            self.state.status = "voice summaries stay off".to_owned();
+        }
+    }
+
+    /// Called by the run loop once the installer exited and the TUI owns the
+    /// terminal again. Voice summaries switch on only if fono is really there.
+    async fn finish_fono_install(&mut self, result: Result<(), String>) -> Result<()> {
+        let program = self
+            .voice_summary_command
+            .first()
+            .cloned()
+            .unwrap_or_default();
+        let available = voice_summary::command_available(&program);
+        self.log_perf_marker(
+            "voice_summary.install",
+            format!("ok={} available={available}", result.is_ok()),
+        );
+        // Inline image placements did not survive leaving the alternate screen.
+        self.clear_image_protocol_work();
+        if available {
+            self.set_voice_summaries(true).await?;
+            self.state.status = "fono installed · voice summaries on".to_owned();
+        } else {
+            self.state.status = match result {
+                Ok(()) => format!("fono install finished but `{program}` is still not on PATH"),
+                Err(error) => format!("fono install failed: {error}"),
+            };
+        }
+        Ok(())
     }
 
     /// Drain completion reports from background voice-summary processes.
@@ -18758,6 +19163,7 @@ impl App {
             Vec::new()
         };
         self.ensure_filtered_message_selection();
+        self.rebuild_status_view();
         self.clear_message_layout_cache();
     }
 
@@ -20327,6 +20733,13 @@ async fn run_app_loop(
             last_full_repaint = Instant::now();
         }
 
+        if std::mem::take(&mut app.pending_fono_install) {
+            run_fono_installer(terminal, app).await?;
+            needs_draw = true;
+            last_full_repaint = Instant::now();
+            loop_started = Instant::now();
+        }
+
         if needs_draw {
             let draw_started = Instant::now();
             terminal.draw(|frame| app.draw(frame))?;
@@ -20403,6 +20816,34 @@ async fn run_app_loop(
     Ok(())
 }
 
+/// Hand the terminal to the fono installer and take it back afterwards. The
+/// installer is interactive (sudo prompt, fono's setup wizard), so the TUI
+/// leaves the alternate screen and raw mode for its whole run. Awaiting it
+/// keeps the runtime free: providers keep syncing into their queues and are
+/// drained in the usual bounded batches once the loop resumes.
+async fn run_fono_installer(
+    terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
+    app: &mut App,
+) -> Result<()> {
+    restore_terminal(terminal)?;
+    println!(
+        "chat-cli: installing fono with `{}`\n",
+        voice_summary::INSTALL_COMMAND
+    );
+    let result = voice_summary::run_installer().await;
+    if let Err(error) = &result {
+        // Keep the installer's output readable before the TUI covers it.
+        println!("\nfono install failed: {error}\nPress Enter to return to chat-cli.");
+        let _ = tokio::task::spawn_blocking(|| {
+            let mut line = String::new();
+            io::stdin().read_line(&mut line)
+        })
+        .await;
+    }
+    *terminal = init_terminal()?;
+    app.finish_fono_install(result).await
+}
+
 fn draw_chat_list_details(app: &App, area: Rect) -> String {
     format!(
         "area={}x{} chats={} visible={} selected={} inbox_style={:?}",
@@ -20472,6 +20913,9 @@ fn overlay_draw_details(app: &App) -> String {
     }
     if app.state.account_setup.is_some() {
         active.push("account_setup");
+    }
+    if app.state.fono_install_prompt.is_some() {
+        active.push("fono_install");
     }
     if app.state.slack_setup.is_some() {
         active.push("slack_setup");
@@ -20983,6 +21427,24 @@ fn typing_preview_text(names: &[&str]) -> Option<String> {
     }
 }
 
+/// Status-bar speaker shown while voice summaries are on / off. Both are
+/// four cells wide so the toggle never shifts its neighbours.
+const VOICE_TOGGLE_ON: &str = " \u{1f50a} ";
+const VOICE_TOGGLE_OFF: &str = " \u{1f507} ";
+const FONO_INSTALL_BUTTON: &str = "[ Install ]";
+const FONO_CLOSE_BUTTON: &str = "[ Close ]";
+const FONO_CANCEL_BUTTON: &str = "[ Cancel ]";
+
+/// Cells the voice toggle takes at the right edge of the status bar; zero
+/// when the terminal is too narrow to spare them.
+fn voice_toggle_width(status_width: u16) -> u16 {
+    if status_width < 24 {
+        0
+    } else {
+        UnicodeWidthStr::width(VOICE_TOGGLE_ON) as u16
+    }
+}
+
 fn spans_width(spans: &[Span<'_>]) -> usize {
     spans
         .iter()
@@ -21309,6 +21771,38 @@ fn compose_wrapped_layout(
         rows.push(String::new());
     }
     (rows, cursor_display)
+}
+
+/// Inverse of `compose_wrapped_layout`: maps a display `(row, col)` to a
+/// logical `(line, char col)`. Rows past the end clamp to the last row; columns
+/// past a row's end clamp to its end (before the soft-wrap break).
+fn compose_position_at_display(
+    lines: &[String],
+    width: usize,
+    display_row: usize,
+    display_col: usize,
+) -> (usize, usize) {
+    let mut remaining = display_row;
+    let mut last = (0usize, 0usize);
+    for (line_index, line) in lines.iter().enumerate() {
+        let chars: Vec<char> = line.chars().collect();
+        let starts = compose_wrap_line_starts(&chars, width);
+        for (segment, &start) in starts.iter().enumerate() {
+            let end = starts.get(segment + 1).copied().unwrap_or(chars.len());
+            let is_last_segment = segment + 1 == starts.len();
+            let max_col = if is_last_segment {
+                end - start
+            } else {
+                (end - start).saturating_sub(1)
+            };
+            if remaining == 0 {
+                return (line_index, start + display_col.min(max_col));
+            }
+            remaining -= 1;
+            last = (line_index, end);
+        }
+    }
+    last
 }
 
 /// Build a styled `Line` for one wrapped compose display row. When
@@ -21839,29 +22333,9 @@ fn open_and_copy_slack_oauth_url(url: &str) {
     let _ = open::that_detached(url);
 }
 
-#[cfg(all(
-    not(test),
-    unix,
-    not(any(target_os = "macos", target_os = "android", target_os = "emscripten"))
-))]
-fn copy_slack_oauth_url_to_clipboard(url: &str) -> Result<(), arboard::Error> {
-    Clipboard::new()?
-        .set()
-        .wait_until(std::time::Instant::now() + Duration::from_millis(150))
-        .text(url.to_owned())
-}
-
-#[cfg(all(
-    not(test),
-    any(
-        not(unix),
-        target_os = "macos",
-        target_os = "android",
-        target_os = "emscripten"
-    )
-))]
-fn copy_slack_oauth_url_to_clipboard(url: &str) -> Result<(), arboard::Error> {
-    Clipboard::new()?.set_text(url.to_owned())
+#[cfg(not(test))]
+fn copy_slack_oauth_url_to_clipboard(url: &str) -> Result<(), String> {
+    crate::clipboard::copy_text(url)
 }
 
 #[cfg(test)]
@@ -21887,13 +22361,15 @@ fn reaction_sender_names(messages: &[Message]) -> HashMap<Arc<str>, String> {
     names
 }
 
-fn poll_vote_count(poll: &Poll, option_id: &str) -> usize {
+/// Votes for `option`. Votes recorded by older builds stored the option label
+/// instead of its hash id, so accept both.
+fn poll_vote_count(poll: &Poll, option: &chat_core::PollOption) -> usize {
     poll.votes
         .iter()
         .filter(|vote| {
             vote.options
                 .iter()
-                .any(|selected| selected.as_ref() == option_id)
+                .any(|selected| selected == &option.id || selected == &option.label)
         })
         .count()
 }
@@ -21916,7 +22392,7 @@ fn poll_result_lines(
             .filter(|vote| {
                 vote.options
                     .iter()
-                    .any(|selected| selected.as_ref() == option.id.as_ref())
+                    .any(|selected| selected == &option.id || selected == &option.label)
             })
             .map(|vote| {
                 sender_names
@@ -22715,7 +23191,7 @@ fn content_copy_text(content: &Content) -> String {
             let mut text = format!("Poll: {}", poll.question);
             for (index, option) in poll.options.iter().enumerate() {
                 text.push_str(&format!("\n{}. {}", index + 1, option.label));
-                let votes = poll_vote_count(poll, &option.id);
+                let votes = poll_vote_count(poll, option);
                 if votes > 0 {
                     text.push_str(&format!("  ({votes})"));
                 }
@@ -22766,6 +23242,170 @@ fn visible_media_caption(media: &Media) -> Option<&str> {
         .map(str::trim)
         .filter(|caption| !caption.is_empty())
         .filter(|caption| !caption.eq_ignore_ascii_case(EMPTY_WHATSAPP_MESSAGE_PLACEHOLDER))
+}
+
+/// Id prefix of the synthetic per-person rows in the grouped Status view.
+const STATUS_GROUP_ID_PREFIX: &str = "status-group:";
+/// How many status media downloads may run at once.
+const STATUS_MEDIA_DOWNLOADS_IN_FLIGHT: usize = 3;
+const STATUS_GROUP_PREVIEW_CHARS: usize = 48;
+
+/// Groups Status updates by who posted them; all of the user's own posts
+/// form one group regardless of which device sent them.
+fn status_group_key(message: &Message) -> Arc<str> {
+    if message.is_from_me {
+        Arc::from("me")
+    } else {
+        message.sender.platform_id.clone()
+    }
+}
+
+fn status_group_id(key: &str) -> MessageId {
+    Arc::from(format!("{STATUS_GROUP_ID_PREFIX}{key}"))
+}
+
+fn status_group_key_from_id(message_id: &str) -> Option<Arc<str>> {
+    message_id
+        .strip_prefix(STATUS_GROUP_ID_PREFIX)
+        .map(Arc::from)
+}
+
+fn status_group_name(message: &Message) -> String {
+    if message.is_from_me {
+        "your updates".to_owned()
+    } else {
+        format!("{}'s updates", message.sender.display_name)
+    }
+}
+
+fn message_media(content: &Content) -> Option<&chat_core::Media> {
+    match content {
+        Content::Image(media)
+        | Content::Video(media)
+        | Content::Audio(media)
+        | Content::File(media)
+        | Content::Sticker(media) => Some(media),
+        _ => None,
+    }
+}
+
+/// One-line summary of a person's updates, e.g.
+/// `▸ 7 updates · 5 photos, 2 videos · 3 new`.
+fn status_group_summary(updates: &[&Message], expanded: bool, unread: usize) -> String {
+    let count = |matches: fn(&Content) -> bool| {
+        updates
+            .iter()
+            .filter(|message| matches(&message.content))
+            .count()
+    };
+    let photos = count(|content| matches!(content, Content::Image(_) | Content::Sticker(_)));
+    let videos = count(|content| matches!(content, Content::Video(_)));
+    let voice = count(|content| matches!(content, Content::Audio(_)));
+    let texts = count(|content| matches!(content, Content::Text(_) | Content::LinkPreview(_)));
+    let other = updates.len() - photos - videos - voice - texts;
+    let plural = |n: usize, one: &str, many: &str| {
+        (n > 0).then(|| format!("{n} {}", if n == 1 { one } else { many }))
+    };
+    let kinds: Vec<String> = [
+        plural(photos, "photo", "photos"),
+        plural(videos, "video", "videos"),
+        plural(voice, "voice note", "voice notes"),
+        plural(texts, "text", "texts"),
+        plural(other, "other", "other"),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+
+    let marker = if expanded { '\u{25be}' } else { '\u{25b8}' };
+    let mut summary = format!(
+        "{marker} {} {} · {}",
+        updates.len(),
+        if updates.len() == 1 {
+            "update"
+        } else {
+            "updates"
+        },
+        kinds.join(", ")
+    );
+    if unread > 0 {
+        summary.push_str(&format!(" · {unread} new"));
+    }
+    if !expanded
+        && let Some(preview) = updates.last().and_then(|message| match &message.content {
+            Content::Text(text) => Some(text.as_ref()),
+            content => message_media(content).and_then(visible_media_caption),
+        })
+    {
+        let flat = preview.split_whitespace().collect::<Vec<_>>().join(" ");
+        if !flat.is_empty() {
+            let mut short: String = flat.chars().take(STATUS_GROUP_PREVIEW_CHARS).collect();
+            if flat.chars().count() > STATUS_GROUP_PREVIEW_CHARS {
+                short.push('…');
+            }
+            summary.push_str(&format!(" · “{short}”"));
+        }
+    }
+    summary
+}
+
+/// Builds the Status chat view: one synthetic row per person (ordered by
+/// their latest update, newest last), followed by that person's updates when
+/// they are expanded. `messages` must be in chronological order.
+fn group_status_messages(
+    messages: &[Message],
+    expanded: &HashSet<Arc<str>>,
+    unread: &HashSet<Arc<str>>,
+) -> Vec<Message> {
+    let mut order: Vec<Arc<str>> = Vec::new();
+    let mut groups: HashMap<Arc<str>, Vec<&Message>> = HashMap::new();
+    for message in messages {
+        let key = status_group_key(message);
+        // Re-append so `order` ends up sorted by each person's latest update.
+        order.retain(|existing| *existing != key);
+        order.push(key.clone());
+        groups.entry(key).or_default().push(message);
+    }
+
+    let mut view = Vec::with_capacity(order.len());
+    for key in order {
+        let Some(updates) = groups.get(&key) else {
+            continue;
+        };
+        let Some(latest) = updates.last() else {
+            continue;
+        };
+        let is_expanded = expanded.contains(&key);
+        let unread_count = updates
+            .iter()
+            .filter(|message| unread.contains(&message.id))
+            .count();
+        view.push(Message {
+            id: status_group_id(&key),
+            chat_id: latest.chat_id.clone(),
+            account: latest.account.clone(),
+            sender: latest.sender.clone(),
+            timestamp: latest.timestamp,
+            edited_at: None,
+            content: Content::Text(Arc::from(status_group_summary(
+                updates,
+                is_expanded,
+                unread_count,
+            ))),
+            reply_to: None,
+            thread_id: None,
+            reactions: Vec::new(),
+            reply_preview: None,
+            receipts: Vec::new(),
+            is_from_me: latest.is_from_me,
+            mentions_me: false,
+            platform_data: PlatformData::default(),
+        });
+        if is_expanded {
+            view.extend(updates.iter().map(|message| (*message).clone()));
+        }
+    }
+    view
 }
 
 fn is_whatsapp_status_chat(chat: &Chat) -> bool {
@@ -24764,6 +25404,96 @@ mod tests {
             app.state.pending_voice_summaries.is_empty(),
             "no voice summary may be queued while the setting is off"
         );
+        Ok(())
+    }
+
+    /// The status-bar speaker switches voice summaries on at once when the
+    /// fono command exists, persists the choice, and switches off again.
+    #[tokio::test]
+    async fn voice_toggle_click_enables_and_disables_when_fono_is_available() -> Result<()> {
+        let mut app = test_app_with_providers(Vec::new()).await?;
+        // `cat` stands in for an installed fono binary.
+        app.voice_summary_command = vec!["cat".to_owned()];
+        let mut terminal = Terminal::new(TestBackend::new(120, 30))?;
+        terminal.draw(|frame| app.draw(frame))?;
+        assert!(buffer_text(terminal.backend().buffer()).contains('\u{1f507}'));
+
+        app.handle_event(AppEvent::Mouse(left_click(118, 29)))
+            .await?;
+        assert!(app.settings.voice_summaries);
+        assert!(!app.state().fono_install_prompt_open());
+        assert!(app.store.app_settings().await?.voice_summaries);
+        terminal.draw(|frame| app.draw(frame))?;
+        assert!(buffer_text(terminal.backend().buffer()).contains('\u{1f50a}'));
+
+        app.handle_event(AppEvent::Mouse(left_click(118, 29)))
+            .await?;
+        assert!(!app.settings.voice_summaries);
+        assert!(!app.store.app_settings().await?.voice_summaries);
+        Ok(())
+    }
+
+    /// Without fono the speaker opens the install dialog instead of enabling
+    /// a voice that cannot speak; cancelling leaves the setting off and
+    /// confirming queues the installer for the run loop.
+    #[tokio::test]
+    async fn voice_toggle_click_offers_install_when_fono_is_missing() -> Result<()> {
+        let mut app = test_app_with_providers(Vec::new()).await?;
+        app.voice_summary_command = vec!["/nonexistent/fono-test-binary".to_owned()];
+        let mut terminal = Terminal::new(TestBackend::new(120, 30))?;
+        terminal.draw(|frame| app.draw(frame))?;
+
+        app.handle_event(AppEvent::Mouse(left_click(118, 29)))
+            .await?;
+        assert!(app.state().fono_install_prompt_open());
+        assert!(!app.settings.voice_summaries);
+        terminal.draw(|frame| app.draw(frame))?;
+        let content = buffer_text(terminal.backend().buffer());
+        assert!(content.contains("Fono is not installed"));
+
+        app.handle_event(AppEvent::Key(key(KeyCode::Esc, KeyModifiers::NONE)))
+            .await?;
+        assert!(!app.state().fono_install_prompt_open());
+        assert!(!app.settings.voice_summaries);
+        assert!(!app.pending_fono_install);
+
+        // The settings entry goes through the same gate.
+        let index = SettingsItem::ALL
+            .iter()
+            .position(|item| *item == SettingsItem::VoiceSummaries)
+            .expect("voice summaries setting exists");
+        app.activate_settings_item(index).await?;
+        assert!(app.state().fono_install_prompt_open());
+        assert!(!app.settings.voice_summaries);
+
+        // Clicking the primary button confirms, exactly like Enter.
+        let (primary, _) = app.fono_install_button_rects(app.state.frame_area);
+        app.handle_event(AppEvent::Mouse(left_click(primary.x + 1, primary.y)))
+            .await?;
+        assert!(!app.state().fono_install_prompt_open());
+        assert_eq!(app.pending_fono_install, voice_summary::install_supported());
+        assert!(
+            !app.settings.voice_summaries,
+            "only a finished install enables it"
+        );
+        Ok(())
+    }
+
+    /// After the installer returns, voice summaries switch on only when the
+    /// command really is available.
+    #[tokio::test]
+    async fn finished_fono_install_enables_voice_only_when_available() -> Result<()> {
+        let mut app = test_app_with_providers(Vec::new()).await?;
+        app.voice_summary_command = vec!["/nonexistent/fono-test-binary".to_owned()];
+        app.finish_fono_install(Err("installer exited with 1".to_owned()))
+            .await?;
+        assert!(!app.settings.voice_summaries);
+        assert!(app.state.status.contains("fono install failed"));
+
+        app.voice_summary_command = vec!["cat".to_owned()];
+        app.finish_fono_install(Ok(())).await?;
+        assert!(app.settings.voice_summaries);
+        assert!(app.store.app_settings().await?.voice_summaries);
         Ok(())
     }
 
@@ -31281,6 +32011,209 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn poll_results_count_legacy_label_votes_and_hash_votes() {
+        let option = |id: &str, label: &str| chat_core::PollOption {
+            id: Arc::from(id),
+            label: Arc::from(label),
+        };
+        let vote = |sender: &str, selected: &str| chat_core::PollVote {
+            sender: Arc::from(sender),
+            options: vec![Arc::from(selected)],
+            timestamp: None,
+        };
+        let poll = Poll {
+            question: Arc::from("q"),
+            options: vec![option("h1", "hot rod"), option("h2", "ambele")],
+            selectable_options_count: Some(1),
+            votes: vec![vote("me", "ambele"), vote("40700000000", "h2")],
+        };
+        assert_eq!(poll_vote_count(&poll, &poll.options[1]), 2);
+        assert_eq!(poll_vote_count(&poll, &poll.options[0]), 0);
+        let text: String = poll_result_lines(&poll, &HashMap::new(), Theme::default())
+            .iter()
+            .map(|line| line.to_string())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(text.contains("ambele — 2 votes"), "{text}");
+    }
+
+    fn status_test_message(chat: &Chat, id: &str, sender: &str, content: Content) -> Message {
+        let mut message = test_incoming_message(chat, id, sender, "");
+        message.content = content;
+        message
+    }
+
+    fn status_test_photo(id: &str, local_path: &Path) -> Content {
+        Content::Image(Media {
+            id: Arc::from(id),
+            file_name: Arc::from(format!("{id}.jpg")),
+            mime_type: Arc::from("image/jpeg"),
+            size_bytes: Some(2048),
+            caption: None,
+            local_path: Some(local_path.to_path_buf()),
+            thumbnail: None,
+        })
+    }
+
+    /// Status updates collapse to one row per person, ordered by each
+    /// person's latest update; expanding a person lists their updates.
+    #[test]
+    fn status_updates_group_per_person_and_expand() {
+        let account_id: ProviderId = Arc::from("whatsapp:status-group");
+        let chat = test_chat(
+            &account_id,
+            Platform::WhatsApp,
+            "whatsapp:status@broadcast",
+            "Status",
+            ChatKind::Direct,
+        );
+        let missing = Path::new("/nonexistent/status-photo.jpg");
+        let messages = vec![
+            status_test_message(&chat, "m1", "Maria", status_test_photo("p1", missing)),
+            status_test_message(
+                &chat,
+                "a1",
+                "Andrei",
+                Content::Text(Arc::from("Back in Cluj")),
+            ),
+            status_test_message(&chat, "m2", "Maria", status_test_photo("p2", missing)),
+            status_test_message(
+                &chat,
+                "m3",
+                "Maria",
+                Content::Video(Media {
+                    id: Arc::from("v1"),
+                    file_name: Arc::from("v1.mp4"),
+                    mime_type: Arc::from("video/mp4"),
+                    size_bytes: Some(4096),
+                    caption: None,
+                    local_path: None,
+                    thumbnail: None,
+                }),
+            ),
+        ];
+        let unread: HashSet<Arc<str>> = [Arc::from("m3")].into_iter().collect();
+
+        let collapsed = group_status_messages(&messages, &HashSet::new(), &unread);
+        assert_eq!(collapsed.len(), 2, "one row per person");
+        // Maria posted last, so her row is the newest (bottom) one.
+        assert_eq!(collapsed[0].sender.display_name.as_ref(), "Andrei");
+        assert_eq!(collapsed[1].sender.display_name.as_ref(), "Maria");
+        let text = |message: &Message| match &message.content {
+            Content::Text(text) => text.to_string(),
+            other => panic!("group row must be text, got {other:?}"),
+        };
+        assert_eq!(
+            text(&collapsed[0]),
+            "\u{25b8} 1 update · 1 text · “Back in Cluj”"
+        );
+        assert_eq!(
+            text(&collapsed[1]),
+            "\u{25b8} 3 updates · 2 photos, 1 video · 1 new"
+        );
+
+        let maria = status_group_key(&messages[0]);
+        let expanded: HashSet<Arc<str>> = [maria.clone()].into_iter().collect();
+        let view = group_status_messages(&messages, &expanded, &unread);
+        let ids: Vec<&str> = view.iter().map(|message| message.id.as_ref()).collect();
+        assert_eq!(
+            ids,
+            vec![
+                status_group_id(status_group_key(&messages[1]).as_ref()).as_ref(),
+                status_group_id(&maria).as_ref(),
+                "m1",
+                "m2",
+                "m3",
+            ]
+        );
+        assert!(text(&view[1]).starts_with('\u{25be}'));
+    }
+
+    /// In the Status chat nothing is fetched while a person is collapsed;
+    /// Enter on their row expands it and starts the media downloads, and
+    /// Enter again collapses it.
+    #[tokio::test]
+    async fn status_group_expands_on_enter_and_fetches_media_lazily() -> Result<()> {
+        let account_id: ProviderId = Arc::from("whatsapp:status-lazy");
+        let chat = test_chat(
+            &account_id,
+            Platform::WhatsApp,
+            "whatsapp:status@broadcast",
+            "Status",
+            ChatKind::Direct,
+        );
+        let account = Account {
+            id: account_id.clone(),
+            platform: Platform::WhatsApp,
+            display_name: Arc::from("WhatsApp"),
+            avatar: None,
+        };
+        let provider = StaticTestProvider::with_account(
+            account,
+            vec![chat.clone()],
+            Vec::new(),
+            OutboundCapabilities::all(),
+        );
+        let mut app = test_app_with_providers(vec![Arc::new(provider)]).await?;
+        assert!(
+            app.state()
+                .selected_chat()
+                .is_some_and(is_whatsapp_status_chat)
+        );
+
+        let missing = Path::new("/nonexistent/status-lazy-photo.jpg");
+        app.state.messages = vec![
+            status_test_message(&chat, "m1", "Maria", status_test_photo("lazy-p1", missing)),
+            status_test_message(&chat, "a1", "Andrei", Content::Text(Arc::from("hello"))),
+            status_test_message(&chat, "m2", "Maria", status_test_photo("lazy-p2", missing)),
+        ];
+        app.apply_message_filter();
+
+        // Collapsed: two rows, no downloads.
+        assert!(app.status_grouping_active());
+        assert_eq!(app.message_source().len(), 2);
+        assert!(app.pending_media_downloads.is_empty());
+
+        // Phase 1: Enter on Maria's row expands it and queues her media.
+        let maria = status_group_key(&app.state.messages[0]);
+        app.state.selected_message_id = Some(status_group_id(&maria));
+        app.open_action_menu();
+        assert!(
+            app.state.action_menu.is_none(),
+            "a person row has no actions"
+        );
+        assert_eq!(app.message_source().len(), 4);
+        assert_eq!(app.pending_media_downloads.len(), 2);
+
+        // Phase 2: completions drain and nothing is re-queued for media the
+        // provider could not deliver.
+        for _ in 0..200 {
+            app.drain_media_downloads();
+            if app.pending_media_downloads.is_empty() {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert!(app.pending_media_downloads.is_empty());
+
+        // Enter again collapses, keeping the row selected.
+        app.open_action_menu();
+        assert_eq!(app.message_source().len(), 2);
+        assert_eq!(
+            app.state.selected_message_id.as_deref(),
+            Some(status_group_id(&maria).as_ref())
+        );
+
+        // A text filter shows flat matches instead of the grouped view.
+        app.state.filters.messages = "hello".to_owned();
+        app.apply_message_filter();
+        assert!(!app.status_grouping_active());
+        assert_eq!(app.message_source().len(), 1);
+        assert_eq!(app.message_source()[0].id.as_ref(), "a1");
+        Ok(())
+    }
+
     // Two-phase contract for on-demand media retrieval: the click immediately
     // flags the download as pending and reports progress, and draining the
     // background completion later applies the final state.
@@ -32573,7 +33506,7 @@ mod tests {
                 || app.state.members_ui.stats_errors.contains_key(&key)
         })
         .await;
-        assert!(app.state.members_ui.stats_errors.get(&key).is_none());
+        assert!(!app.state.members_ui.stats_errors.contains_key(&key));
         let (lines, _, _) = app.overview_detail_lines(60);
         let text: Vec<String> = lines.iter().map(line_text).collect();
         assert!(!text.iter().any(|line| line.contains("Computing activity")));

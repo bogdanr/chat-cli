@@ -56,6 +56,7 @@ pub struct WhatsAppProvider {
     messages: Arc<RwLock<Vec<Message>>>,
     profiles: Arc<RwLock<HashMap<PlatformId, Sender>>>,
     pending_reactions: Arc<RwLock<HashMap<MessageId, Vec<PendingReaction>>>>,
+    pending_poll_votes: PendingPollVotes,
     /// Chats manually flagged "unread" on another client. Reading them here
     /// must also clear the flag through app state, not just send receipts.
     marked_unread: Arc<RwLock<HashSet<ChatId>>>,
@@ -83,6 +84,16 @@ impl WhatsAppProviderOptions {
         }
     }
 }
+
+/// A poll vote that arrived before its poll message was known.
+#[derive(Clone, Debug)]
+struct PendingPollVote {
+    sender: Arc<str>,
+    options: Vec<Arc<str>>,
+    timestamp: Option<Timestamp>,
+}
+
+type PendingPollVotes = Arc<RwLock<HashMap<MessageId, Vec<PendingPollVote>>>>;
 
 #[derive(Clone, Debug)]
 struct PendingReaction {
@@ -139,6 +150,7 @@ impl WhatsAppProvider {
             messages: Arc::new(RwLock::new(Vec::new())),
             profiles: Arc::new(RwLock::new(HashMap::new())),
             pending_reactions: Arc::new(RwLock::new(HashMap::new())),
+            pending_poll_votes: Arc::new(RwLock::new(HashMap::new())),
             marked_unread: Arc::new(RwLock::new(HashSet::new())),
             log_path: Arc::new(options.log_path),
             events: EventBus::new(),
@@ -165,6 +177,7 @@ impl WhatsAppProvider {
         let messages = Arc::clone(&self.messages);
         let profiles = Arc::clone(&self.profiles);
         let pending_reactions = Arc::clone(&self.pending_reactions);
+        let pending_poll_votes = Arc::clone(&self.pending_poll_votes);
         let marked_unread = Arc::clone(&self.marked_unread);
         let log_path = Arc::clone(&self.log_path);
         let events = self.events.clone();
@@ -180,6 +193,7 @@ impl WhatsAppProvider {
                     messages: &messages,
                     profiles: &profiles,
                     pending_reactions: &pending_reactions,
+                    pending_poll_votes: &pending_poll_votes,
                     marked_unread: &marked_unread,
                     log_path: log_path.as_ref().as_ref(),
                     events: &events,
@@ -660,8 +674,34 @@ impl Provider for WhatsAppProvider {
         Ok(edited_at)
     }
 
-    async fn download_media(&self, _media: &Media) -> Result<PathBuf> {
-        bail!("WhatsApp media download is not wired yet")
+    /// Fetches media the bridge deferred at arrival (status posts are only
+    /// downloaded on demand). Media that was downloaded eagerly is already at
+    /// its `local_path` and is returned without a bridge round-trip.
+    async fn download_media(&self, media: &Media) -> Result<PathBuf> {
+        if let Some(path) = media.local_path.as_ref().filter(|path| path.exists()) {
+            return Ok(path.clone());
+        }
+        let handle = self.handle;
+        let media_id = media.id.to_string();
+        let file_name = media.file_name.to_string();
+        self.emit_network_activity(NetworkActivityDirection::Tx, NetworkActivityKind::Other);
+        let raw = tokio::task::spawn_blocking(move || {
+            bridge::download_media(handle, &media_id, &file_name)
+        })
+        .await??;
+        self.emit_network_activity(NetworkActivityDirection::Rx, NetworkActivityKind::Other);
+        let event = BridgeEvent::decode(&raw)?;
+        if event.kind != "media_downloaded" {
+            bail!(
+                "{}",
+                event
+                    .message
+                    .unwrap_or_else(|| "WhatsApp media download failed".to_owned())
+            );
+        }
+        event
+            .media_local_path
+            .ok_or_else(|| anyhow::anyhow!("WhatsApp bridge returned no media path"))
     }
 
     async fn mark_read(&self, chat_id: &ChatId, request: &MarkReadRequest) -> Result<()> {
@@ -873,6 +913,7 @@ impl Provider for WhatsAppProvider {
                 messages: &self.messages,
                 profiles: &self.profiles,
                 pending_reactions: &self.pending_reactions,
+                pending_poll_votes: &self.pending_poll_votes,
                 marked_unread: &self.marked_unread,
                 log_path: self.log_path.as_ref().as_ref(),
                 events: &self.events,
@@ -1648,6 +1689,7 @@ struct BridgeForwardContext<'a> {
     messages: &'a Arc<RwLock<Vec<Message>>>,
     profiles: &'a Arc<RwLock<HashMap<PlatformId, Sender>>>,
     pending_reactions: &'a Arc<RwLock<HashMap<MessageId, Vec<PendingReaction>>>>,
+    pending_poll_votes: &'a PendingPollVotes,
     marked_unread: &'a Arc<RwLock<HashSet<ChatId>>>,
     log_path: Option<&'a PathBuf>,
     events: &'a EventBus,
@@ -2040,6 +2082,7 @@ fn forward_message_event(
             },
         };
         apply_pending_reactions(context.pending_reactions, &mut message);
+        apply_pending_poll_votes(context.pending_poll_votes, &mut message);
         lock_rw_write(context.messages).push(message.clone());
         context.events.send(ProviderEvent::Message {
             message,
@@ -2760,9 +2803,7 @@ fn forward_poll_vote_event(context: &BridgeForwardContext<'_>, event: BridgeEven
         .filter(|option| !option.is_empty())
         .map(arc_str)
         .collect::<Vec<_>>();
-    if selected_options.is_empty() {
-        return;
-    }
+    // An empty selection is a retracted vote; `apply_poll_vote` removes it.
 
     if let Some(sender_name) = event.sender_name.clone().filter(|name| !name.is_empty()) {
         upsert_profile(
@@ -2779,9 +2820,21 @@ fn forward_poll_vote_event(context: &BridgeForwardContext<'_>, event: BridgeEven
     {
         let mut messages = lock_rw_write(context.messages);
         if let Some(message) = messages.iter_mut().find(|message| message.id == message_id) {
-            apply_poll_vote(message, sender, selected_options, timestamp);
+            apply_poll_vote(message, sender.clone(), selected_options.clone(), timestamp);
             changed = Some(message.clone());
         }
+    }
+    if changed.is_none() {
+        // The poll is not known yet (vote raced ahead of it, or the poll is
+        // outside the in-memory window): keep the vote for when it appears.
+        lock_rw_write(context.pending_poll_votes)
+            .entry(message_id.clone())
+            .or_default()
+            .push(PendingPollVote {
+                sender,
+                options: selected_options,
+                timestamp,
+            });
     }
     if let Some(message) = changed {
         context
@@ -2800,6 +2853,9 @@ fn apply_poll_vote(
         return;
     };
     poll.votes.retain(|vote| vote.sender != sender);
+    if selected_options.is_empty() {
+        return;
+    }
     poll.votes.push(PollVote {
         sender,
         options: selected_options,
@@ -2823,6 +2879,16 @@ fn reactions_from_event(event: &BridgeEvent) -> Vec<Reaction> {
         })
         .filter(|reaction| !reaction.senders.is_empty())
         .collect()
+}
+
+fn apply_pending_poll_votes(pending: &PendingPollVotes, message: &mut Message) {
+    if !matches!(message.content, Content::Poll(_)) {
+        return;
+    }
+    let votes = lock_rw_write(pending).remove(&message.id);
+    for vote in votes.into_iter().flatten() {
+        apply_poll_vote(message, vote.sender, vote.options, vote.timestamp);
+    }
 }
 
 fn apply_pending_reactions(
@@ -3388,6 +3454,56 @@ fn lock_rw_write<T>(lock: &RwLock<T>) -> std::sync::RwLockWriteGuard<'_, T> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn poll_votes_arriving_before_the_poll_are_applied_when_it_appears() {
+        let pending: PendingPollVotes = Arc::new(RwLock::new(HashMap::new()));
+        let id: MessageId = Arc::from("poll-1");
+        lock_rw_write(&pending).entry(id.clone()).or_default().push(PendingPollVote {
+            sender: arc_str("40700000000@s.whatsapp.net"),
+            options: vec![arc_str("h2")],
+            timestamp: None,
+        });
+        let mut message = Message {
+            id: id.clone(),
+            content: Content::Poll(Poll {
+                question: arc_str("q"),
+                options: Vec::new(),
+                selectable_options_count: Some(1),
+                votes: Vec::new(),
+            }),
+            chat_id: arc_str("whatsapp:g@g.us"),
+            account: arc_str("whatsapp"),
+            sender: Sender {
+                platform_id: arc_str("40700000001@s.whatsapp.net"),
+                display_name: arc_str("Creator"),
+                avatar: None,
+            },
+            timestamp: Utc::now(),
+            edited_at: None,
+            reply_to: None,
+            thread_id: None,
+            reactions: Vec::new(),
+            reply_preview: None,
+            receipts: Vec::new(),
+            is_from_me: false,
+            mentions_me: false,
+            platform_data: PlatformData::default(),
+        };
+        apply_pending_poll_votes(&pending, &mut message);
+        let Content::Poll(poll) = &message.content else {
+            panic!("poll expected")
+        };
+        assert_eq!(poll.votes.len(), 1);
+        assert!(lock_rw_read(&pending).is_empty());
+
+        // An empty selection retracts the voter's earlier vote.
+        apply_poll_vote(&mut message, arc_str("40700000000@s.whatsapp.net"), Vec::new(), None);
+        let Content::Poll(poll) = &message.content else {
+            panic!("poll expected")
+        };
+        assert!(poll.votes.is_empty());
+    }
+
     use super::*;
     use chat_core::{Provider, ReadTarget};
     use std::{fs, sync::OnceLock, time::Duration};

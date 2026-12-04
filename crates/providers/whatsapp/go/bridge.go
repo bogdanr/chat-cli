@@ -1042,6 +1042,12 @@ func C_SendPollVote(clientID C.uint64_t, chatJID *C.char, senderJID *C.char, mes
 	if err := json.Unmarshal([]byte(C.GoString(selectedOptionsJSON)), &selectedOptions); err != nil {
 		return cJSON(bridgeEvent{Type: "error", Message: fmt.Sprintf("invalid poll vote options: %v", err)})
 	}
+	// Poll option ids are the hex SHA-256 of the option name, the same form
+	// incoming votes use. Report our own vote that way so it matches options.
+	selectedOptionIDs := make([]string, 0, len(selectedOptions))
+	for _, hash := range whatsmeow.HashPollOptions(selectedOptions) {
+		selectedOptionIDs = append(selectedOptionIDs, hex.EncodeToString(hash))
+	}
 	if strings.HasPrefix(c.dbPath, "test:") {
 		return cJSON(bridgeEvent{
 			Type:              "poll_vote",
@@ -1051,7 +1057,7 @@ func C_SendPollVote(clientID C.uint64_t, chatJID *C.char, senderJID *C.char, mes
 			Timestamp:         time.Now().UTC().Format(time.RFC3339Nano),
 			FromMe:            true,
 			PollVoteMessageID: targetID,
-			PollVoteOptions:   selectedOptions,
+			PollVoteOptions:   selectedOptionIDs,
 		})
 	}
 	if c.wa == nil {
@@ -1071,11 +1077,39 @@ func C_SendPollVote(clientID C.uint64_t, chatJID *C.char, senderJID *C.char, mes
 			return cJSON(bridgeEvent{Type: "error", Message: fmt.Sprintf("invalid WhatsApp sender JID: %v", err)})
 		}
 	}
+	isFromMe := sender.IsEmpty() || senderRaw == c.ownJID()
+	// The poll's message secret is keyed by the creator's identity as it was
+	// addressed on the wire (LID in LID-addressed groups), while our stored
+	// sender is canonicalized to a phone JID. whatsmeow derives the vote key
+	// from that identity and picks our own voter ID (LID vs phone) from its
+	// server, so passing the wrong flavor yields a vote other clients cannot
+	// decrypt. Resolve the real sender from the stored secret instead.
+	if c.wa.Store != nil && c.wa.Store.MsgSecrets != nil {
+		candidates := []types.JID{sender}
+		if sender.IsEmpty() {
+			candidates = []types.JID{c.wa.Store.GetLID(), c.wa.Store.GetJID()}
+		}
+		for _, candidate := range candidates {
+			if candidate.IsEmpty() {
+				continue
+			}
+			secret, realSender, secretErr := c.wa.Store.MsgSecrets.GetMessageSecret(context.Background(), chat, candidate, targetID)
+			if secretErr != nil || secret == nil || realSender.IsEmpty() {
+				continue
+			}
+			sender = realSender.ToNonAD()
+			own := c.wa.Store.GetLID()
+			if sender.User == c.wa.Store.GetJID().User || (!own.IsEmpty() && sender.User == own.User) {
+				isFromMe = true
+			}
+			break
+		}
+	}
 	pollInfo := &types.MessageInfo{
 		MessageSource: types.MessageSource{
 			Chat:     chat,
 			Sender:   sender,
-			IsFromMe: sender.IsEmpty() || senderRaw == c.ownJID(),
+			IsFromMe: isFromMe,
 			IsGroup:  chat.Server == types.GroupServer,
 		},
 		ID: targetID,
@@ -1101,7 +1135,7 @@ func C_SendPollVote(clientID C.uint64_t, chatJID *C.char, senderJID *C.char, mes
 		Timestamp:         time.Now().UTC().Format(time.RFC3339Nano),
 		FromMe:            true,
 		PollVoteMessageID: targetID,
-		PollVoteOptions:   selectedOptions,
+		PollVoteOptions:   selectedOptionIDs,
 	})
 }
 
@@ -2092,7 +2126,9 @@ func emitMessageEvent(c *client, message *events.Message, eventType string) {
 	if messagePayload.GetPollUpdateMessage() != nil {
 		if c != nil && c.wa != nil {
 			vote, err := c.wa.DecryptPollVote(ctx, message)
-			if err == nil && vote != nil {
+			if err != nil {
+				c.log("decrypt WhatsApp poll vote failed chat=%s sender=%s poll=%s: %v", chatJID.String(), message.Info.Sender.String(), message.Message.GetPollUpdateMessage().GetPollCreationMessageKey().GetID(), err)
+			} else if vote != nil {
 				emitPollVoteEvent(c, message, vote, chatJID, chatName, senderName, isGroup)
 			}
 		}
@@ -2134,7 +2170,11 @@ func emitMessageEvent(c *client, message *events.Message, eventType string) {
 			}
 		}
 	} else {
-		applyMedia(c, message.Info.ID, messagePayload, &event)
+		// Status posts are fetched lazily: a contact can post dozens of
+		// photos and videos a day, so only the embedded thumbnail is kept
+		// until the consumer asks for the full media (C_DownloadMedia).
+		deferDownload := message.Info.Chat == types.StatusBroadcastJID
+		applyMedia(c, message.Info.ID, messagePayload, &event, deferDownload)
 	}
 	applyQuotedReply(c, ctx, message, messagePayload, chatJID, &event)
 	if shouldSkipUnsupportedDisplayMessage(event) {
@@ -3001,7 +3041,7 @@ func outboundMediaMessage(contentType string, upload whatsmeow.UploadResponse, m
 	}
 }
 
-func applyMedia(c *client, messageID string, message *waProto.Message, event *bridgeEvent) {
+func applyMedia(c *client, messageID string, message *waProto.Message, event *bridgeEvent, deferDownload bool) {
 	message = displayableMessage(message)
 	if message == nil || event == nil {
 		return
@@ -3016,7 +3056,7 @@ func applyMedia(c *client, messageID string, message *waProto.Message, event *br
 		event.Text = image.GetCaption()
 		event.MediaFileName = mediaFileName(event.MediaID, event.MediaMime, "jpg")
 		event.MediaThumbnail = c.writeMediaThumbnail(event.MediaID, image.GetJPEGThumbnail(), "jpg")
-		event.MediaLocalPath = c.downloadMedia(ctx, event.MediaID, event.MediaFileName, image)
+		event.MediaLocalPath = c.fetchOrDeferMedia(ctx, deferDownload, event.MediaID, event.MediaFileName, image, &waProto.Message{ImageMessage: image})
 		return
 	}
 	if video := message.GetVideoMessage(); video != nil {
@@ -3028,7 +3068,7 @@ func applyMedia(c *client, messageID string, message *waProto.Message, event *br
 		event.Text = video.GetCaption()
 		event.MediaFileName = mediaFileName(event.MediaID, event.MediaMime, "mp4")
 		event.MediaThumbnail = c.writeMediaThumbnail(event.MediaID, video.GetJPEGThumbnail(), "jpg")
-		event.MediaLocalPath = c.downloadMedia(ctx, event.MediaID, event.MediaFileName, video)
+		event.MediaLocalPath = c.fetchOrDeferMedia(ctx, deferDownload, event.MediaID, event.MediaFileName, video, &waProto.Message{VideoMessage: video})
 		return
 	}
 	if audio := message.GetAudioMessage(); audio != nil {
@@ -3037,7 +3077,7 @@ func applyMedia(c *client, messageID string, message *waProto.Message, event *br
 		event.MediaMime = firstNonEmpty(audio.GetMimetype(), "audio/ogg")
 		event.MediaSize = audio.GetFileLength()
 		event.MediaFileName = mediaFileName(event.MediaID, event.MediaMime, "ogg")
-		event.MediaLocalPath = c.downloadMedia(ctx, event.MediaID, event.MediaFileName, audio)
+		event.MediaLocalPath = c.fetchOrDeferMedia(ctx, deferDownload, event.MediaID, event.MediaFileName, audio, &waProto.Message{AudioMessage: audio})
 		return
 	}
 	if document := message.GetDocumentMessage(); document != nil {
@@ -3048,7 +3088,7 @@ func applyMedia(c *client, messageID string, message *waProto.Message, event *br
 		event.Caption = document.GetCaption()
 		event.Text = document.GetCaption()
 		event.MediaFileName = firstNonEmpty(document.GetFileName(), mediaFileName(event.MediaID, event.MediaMime, "bin"))
-		event.MediaLocalPath = c.downloadMedia(ctx, event.MediaID, event.MediaFileName, document)
+		event.MediaLocalPath = c.fetchOrDeferMedia(ctx, deferDownload, event.MediaID, event.MediaFileName, document, &waProto.Message{DocumentMessage: document})
 		return
 	}
 	if sticker := message.GetStickerMessage(); sticker != nil {
@@ -3057,9 +3097,149 @@ func applyMedia(c *client, messageID string, message *waProto.Message, event *br
 		event.MediaMime = firstNonEmpty(sticker.GetMimetype(), "image/webp")
 		event.MediaSize = sticker.GetFileLength()
 		event.MediaFileName = mediaFileName(event.MediaID, event.MediaMime, "webp")
-		event.MediaLocalPath = c.downloadMedia(ctx, event.MediaID, event.MediaFileName, sticker)
+		event.MediaLocalPath = c.fetchOrDeferMedia(ctx, deferDownload, event.MediaID, event.MediaFileName, sticker, &waProto.Message{StickerMessage: sticker})
 		return
 	}
+}
+
+// fetchOrDeferMedia downloads media right away, or - for deferred media -
+// only reserves its cache path and remembers how to fetch it later.
+func (c *client) fetchOrDeferMedia(ctx context.Context, deferDownload bool, mediaID, fileName string, media whatsmeow.DownloadableMessage, descriptor *waProto.Message) string {
+	if !deferDownload {
+		return c.downloadMedia(ctx, mediaID, fileName, media)
+	}
+	return c.deferMedia(mediaID, fileName, descriptor)
+}
+
+// pendingMediaMaxAge bounds how long a deferred-media descriptor is kept.
+// Status posts expire after 24 hours, so anything older can never be fetched.
+const pendingMediaMaxAge = 48 * time.Hour
+
+var pendingMediaSweep sync.Once
+
+func pendingMediaPath(dir, mediaID string) string {
+	return filepath.Join(dir, safeFileName(mediaID)+".pending")
+}
+
+// deferMedia stores the media message (keys and direct path, no content) next
+// to the cache so a later C_DownloadMedia call can fetch it, and returns the
+// path the file will have once downloaded. The path is returned even though
+// the file does not exist yet: consumers treat it as a reserved destination.
+func (c *client) deferMedia(mediaID, fileName string, descriptor *waProto.Message) string {
+	if c == nil || descriptor == nil || mediaID == "" || strings.HasPrefix(c.dbPath, "test:") {
+		return ""
+	}
+	dir := mediaCacheDir(c.dbPath)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		c.log("create media cache failed: %v", err)
+		return ""
+	}
+	pendingMediaSweep.Do(func() { go sweepPendingMedia(dir) })
+	path := filepath.Join(dir, safeFileName(fileName))
+	if info, err := os.Stat(path); err == nil && info.Size() > 0 {
+		return path
+	}
+	payload, err := proto.Marshal(descriptor)
+	if err != nil {
+		c.log("encode deferred WhatsApp media failed media_id=%s: %v", mediaID, err)
+		return ""
+	}
+	if err := os.WriteFile(pendingMediaPath(dir, mediaID), payload, 0o600); err != nil {
+		c.log("write deferred WhatsApp media failed media_id=%s: %v", mediaID, err)
+		return ""
+	}
+	return path
+}
+
+// sweepPendingMedia removes descriptors of deferred media that was never
+// requested and has expired on WhatsApp's side.
+func sweepPendingMedia(dir string) {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return
+	}
+	cutoff := time.Now().Add(-pendingMediaMaxAge)
+	for _, entry := range entries {
+		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".pending") {
+			continue
+		}
+		if info, err := entry.Info(); err == nil && info.ModTime().Before(cutoff) {
+			_ = os.Remove(filepath.Join(dir, entry.Name()))
+		}
+	}
+}
+
+func deferredDownloadable(message *waProto.Message) whatsmeow.DownloadableMessage {
+	switch {
+	case message.GetImageMessage() != nil:
+		return message.GetImageMessage()
+	case message.GetVideoMessage() != nil:
+		return message.GetVideoMessage()
+	case message.GetAudioMessage() != nil:
+		return message.GetAudioMessage()
+	case message.GetDocumentMessage() != nil:
+		return message.GetDocumentMessage()
+	case message.GetStickerMessage() != nil:
+		return message.GetStickerMessage()
+	}
+	return nil
+}
+
+// downloadDeferredMedia fetches media whose download was deferred by
+// deferMedia and returns the cached file path.
+func (c *client) downloadDeferredMedia(ctx context.Context, mediaID, fileName string) (string, error) {
+	dir := mediaCacheDir(c.dbPath)
+	path := filepath.Join(dir, safeFileName(fileName))
+	if info, err := os.Stat(path); err == nil && info.Size() > 0 {
+		return path, nil
+	}
+	pending := pendingMediaPath(dir, mediaID)
+	payload, err := os.ReadFile(pending)
+	if err != nil {
+		return "", fmt.Errorf("media is no longer available")
+	}
+	var descriptor waProto.Message
+	if err := proto.Unmarshal(payload, &descriptor); err != nil {
+		return "", fmt.Errorf("stored media details are unreadable: %w", err)
+	}
+	media := deferredDownloadable(&descriptor)
+	if media == nil {
+		return "", fmt.Errorf("stored media details are empty")
+	}
+	downloaded := c.downloadMedia(ctx, mediaID, fileName, media)
+	if downloaded == "" {
+		return "", fmt.Errorf("download failed (the post may have expired)")
+	}
+	_ = os.Remove(pending)
+	return downloaded, nil
+}
+
+//export C_DownloadMedia
+func C_DownloadMedia(clientID C.uint64_t, mediaID *C.char, fileName *C.char) *C.char {
+	mu.Lock()
+	c, ok := clients[uint64(clientID)]
+	mu.Unlock()
+	if !ok {
+		return cJSON(bridgeEvent{Type: "error", Message: "unknown WhatsApp bridge client"})
+	}
+	id := strings.TrimSpace(C.GoString(mediaID))
+	name := strings.TrimSpace(C.GoString(fileName))
+	if id == "" || name == "" {
+		return cJSON(bridgeEvent{Type: "error", Message: "media id and file name are required"})
+	}
+	if strings.HasPrefix(c.dbPath, "test:") {
+		return cJSON(bridgeEvent{Type: "error", Message: "media download is unavailable in test mode"})
+	}
+	if c.wa == nil || !c.wa.IsConnected() {
+		return cJSON(bridgeEvent{Type: "error", Message: "WhatsApp bridge client is not connected"})
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+	path, err := c.downloadDeferredMedia(ctx, id, name)
+	if err != nil {
+		return cJSON(bridgeEvent{Type: "error", Message: err.Error()})
+	}
+	return cJSON(bridgeEvent{Type: "media_downloaded", MediaID: id, MediaLocalPath: path})
 }
 
 func (c *client) downloadMedia(ctx context.Context, mediaID, fileName string, media whatsmeow.DownloadableMessage) string {
