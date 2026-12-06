@@ -453,6 +453,53 @@ struct ImageProtocolFetchResult {
     key: ImageProtocolKey,
     result: Result<Protocol, String>,
     elapsed: Duration,
+    /// How long the request sat in the queue before a worker picked it up.
+    waited: Duration,
+    priority: ImageProtocolPriority,
+}
+
+/// Terminal-image builds (decode, resize, protocol encode) running at once.
+/// Every build is CPU-bound, so an unbounded burst (opening a chat full of
+/// photos) made each one several times slower and starved the event loop.
+const IMAGE_PROTOCOL_BUILDS_IN_FLIGHT: usize = 4;
+/// Inline previews and avatars leave one worker free, so the image the user
+/// just opened never waits behind a screenful of thumbnails.
+const IMAGE_PROTOCOL_BACKGROUND_BUILDS_IN_FLIGHT: usize = IMAGE_PROTOCOL_BUILDS_IN_FLIGHT - 1;
+
+/// How urgently a terminal-image build is wanted. Higher builds first.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+enum ImageProtocolPriority {
+    /// Inline previews and avatars: nice to have as they scroll into view.
+    Background,
+    /// The image viewer: the user explicitly asked to see this one.
+    Viewer,
+}
+
+impl ImageProtocolPriority {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Background => "background",
+            Self::Viewer => "viewer",
+        }
+    }
+}
+
+enum ImageProtocolSource {
+    Path(PathBuf),
+    Bytes(Arc<[u8]>),
+}
+
+/// A terminal-image build waiting for a worker.
+struct QueuedImageProtocol {
+    key: ImageProtocolKey,
+    source: ImageProtocolSource,
+    size: Size,
+    priority: ImageProtocolPriority,
+    /// Draw that last asked for this image. Requests the latest draw no
+    /// longer makes (scrolled away, chat switched, viewer closed) are dropped
+    /// instead of built.
+    requested_frame: u64,
+    queued_at: Instant,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -2714,9 +2761,14 @@ pub struct AppState {
     compose_attach_button: Option<Rect>,
     /// Text area of the main compose editor (last draw), for click-to-place-cursor.
     compose_editor_area: Rect,
-    /// Grouped (one row per person) view of the Status chat; rebuilt by
-    /// `apply_message_filter`.
+    /// Grouped (one row per person) view of the Status chat. This is what the
+    /// messages pane draws and navigates while grouping is active; kept in
+    /// step with `messages` by `sync_status_view`.
     status_view: Vec<Message>,
+    /// Fingerprint of the inputs `status_view` was last built from, so the
+    /// draw path only regroups when the updates, expansion or unread state
+    /// actually changed.
+    status_view_fingerprint: Option<u64>,
     /// People whose Status updates are expanded in the grouped view.
     status_expanded: HashSet<Arc<str>>,
     /// Clickable formatting buttons shown on the compose border while text is
@@ -2843,6 +2895,7 @@ impl Default for AppState {
             compose_attach_button: None,
             compose_editor_area: Rect::default(),
             status_view: Vec::new(),
+            status_view_fingerprint: None,
             status_expanded: HashSet::new(),
             compose_format_buttons: Vec::new(),
             compose_tray_hits: Vec::new(),
@@ -3025,6 +3078,19 @@ impl AppState {
             .map(|overlay| overlay.selected)
     }
 
+    /// The message list the messages pane shows and navigates: text-filter
+    /// matches, the grouped Status view, or the plain timeline. Borrows only
+    /// the state so draw code can keep its caches mutably borrowed alongside.
+    fn displayed_messages(&self, filter_active: bool, status_grouped: bool) -> &[Message] {
+        if filter_active {
+            &self.filtered_messages
+        } else if status_grouped {
+            &self.status_view
+        } else {
+            &self.messages
+        }
+    }
+
     pub fn account_switcher_open(&self) -> bool {
         self.account_switcher.is_some()
     }
@@ -3194,8 +3260,19 @@ pub struct App {
     discovery_generation: u64,
     pending_discovery_query: Option<(String, u64)>,
     image_picker: Option<Picker>,
-    image_protocol_cache: HashMap<ImageProtocolKey, Result<Protocol, String>>,
+    /// Built terminal images. Shared (`Arc`) because a Kitty protocol carries
+    /// its whole transmit payload, megabytes for a viewer-sized image, and
+    /// the draw path looks every visible image up on every frame.
+    image_protocol_cache: HashMap<ImageProtocolKey, Result<Arc<Protocol>, String>>,
+    /// Keys that are queued or being built.
     pending_image_protocols: HashSet<ImageProtocolKey>,
+    /// Builds waiting for a worker, in request order.
+    queued_image_protocols: Vec<QueuedImageProtocol>,
+    /// Builds currently on a blocking worker, by priority.
+    running_image_protocols: usize,
+    running_background_image_protocols: usize,
+    /// Queued builds dropped unbuilt since the last drain log line.
+    stale_image_protocols: usize,
     image_protocol_tx: mpsc::UnboundedSender<ImageProtocolFetchResult>,
     image_protocol_rx: mpsc::UnboundedReceiver<ImageProtocolFetchResult>,
     chat_persist_tx: mpsc::UnboundedSender<Chat>,
@@ -3405,6 +3482,10 @@ impl App {
             image_picker: None,
             image_protocol_cache: HashMap::new(),
             pending_image_protocols: HashSet::new(),
+            queued_image_protocols: Vec::new(),
+            running_image_protocols: 0,
+            running_background_image_protocols: 0,
+            stale_image_protocols: 0,
             image_protocol_tx,
             image_protocol_rx,
             chat_persist_tx,
@@ -3911,6 +3992,7 @@ impl App {
         {
             drained += 1;
             self.pending_image_protocols.remove(&result.key);
+            self.finish_image_protocol_build(result.priority);
             let result_failed = result.result.is_err();
             if result_failed {
                 errors += 1;
@@ -3921,26 +4003,149 @@ impl App {
                 result.elapsed,
                 result_failed,
                 format!(
-                    "path={} width={} height={} result={result_status}",
+                    "path={} width={} height={} priority={} wait_ms={:.3} result={result_status}",
                     result.key.path.display(),
                     result.key.width,
                     result.key.height,
+                    result.priority.label(),
+                    result.waited.as_secs_f64() * 1000.0,
                 ),
             );
-            self.image_protocol_cache.insert(result.key, result.result);
+            self.image_protocol_cache
+                .insert(result.key, result.result.map(Arc::new));
             changed = true;
         }
         if changed {
+            // Finished builds freed workers: hand them the next requests.
+            self.pump_image_protocol_builds();
+            let stale = std::mem::take(&mut self.stale_image_protocols);
             self.log_slow_perf_duration(
                 "image_protocol.drain",
                 drain_started,
                 format!(
-                    "count={drained} errors={errors} budget_exhausted={}",
+                    "count={drained} errors={errors} stale={stale} queued={} running={} budget_exhausted={}",
+                    self.queued_image_protocols.len(),
+                    self.running_image_protocols,
                     drain_started.elapsed() >= COMPLETION_DRAIN_BUDGET
                 ),
             );
         }
         changed
+    }
+
+    fn finish_image_protocol_build(&mut self, priority: ImageProtocolPriority) {
+        self.running_image_protocols = self.running_image_protocols.saturating_sub(1);
+        if priority == ImageProtocolPriority::Background {
+            self.running_background_image_protocols =
+                self.running_background_image_protocols.saturating_sub(1);
+        }
+    }
+
+    /// Queues a terminal-image build, or refreshes the request if it is
+    /// already waiting. Draw-safe: nothing is decoded here; workers are
+    /// started by [`Self::pump_image_protocol_builds`].
+    fn request_image_protocol(
+        &mut self,
+        key: &ImageProtocolKey,
+        source: ImageProtocolSource,
+        size: Size,
+        priority: ImageProtocolPriority,
+    ) {
+        if self.image_protocol_cache.contains_key(key) {
+            return;
+        }
+        if !self.pending_image_protocols.insert(key.clone()) {
+            // Already queued or building. If it is still waiting, note that
+            // it is still wanted (and by whom).
+            if let Some(queued) = self
+                .queued_image_protocols
+                .iter_mut()
+                .find(|queued| queued.key == *key)
+            {
+                queued.requested_frame = self.draw_frame_counter;
+                queued.priority = queued.priority.max(priority);
+            }
+            return;
+        }
+        self.queued_image_protocols.push(QueuedImageProtocol {
+            key: key.clone(),
+            source,
+            size,
+            priority,
+            requested_frame: self.draw_frame_counter,
+            queued_at: Instant::now(),
+        });
+    }
+
+    /// Starts queued terminal-image builds while workers are free: the
+    /// viewer's image first, then inline previews in request (top-down)
+    /// order. Requests the latest draw did not repeat are dropped, so
+    /// scrolling through a long chat never builds images already off screen.
+    fn pump_image_protocol_builds(&mut self) {
+        let latest_frame = self.draw_frame_counter;
+        let before = self.queued_image_protocols.len();
+        let pending = &mut self.pending_image_protocols;
+        self.queued_image_protocols.retain(|queued| {
+            let wanted = queued.requested_frame == latest_frame;
+            if !wanted {
+                pending.remove(&queued.key);
+            }
+            wanted
+        });
+        self.stale_image_protocols += before - self.queued_image_protocols.len();
+
+        let Some(picker) = self.image_picker.clone() else {
+            return;
+        };
+        while self.running_image_protocols < IMAGE_PROTOCOL_BUILDS_IN_FLIGHT {
+            let background_allowed = self.running_background_image_protocols
+                < IMAGE_PROTOCOL_BACKGROUND_BUILDS_IN_FLIGHT;
+            // First request of the highest priority that may start now.
+            let next = self
+                .queued_image_protocols
+                .iter()
+                .enumerate()
+                .filter(|(_, queued)| {
+                    background_allowed || queued.priority > ImageProtocolPriority::Background
+                })
+                .max_by_key(|(index, queued)| (queued.priority, std::cmp::Reverse(*index)))
+                .map(|(index, _)| index);
+            let Some(index) = next else {
+                break;
+            };
+            let job = self.queued_image_protocols.remove(index);
+            self.running_image_protocols += 1;
+            if job.priority == ImageProtocolPriority::Background {
+                self.running_background_image_protocols += 1;
+            }
+
+            let picker = picker.clone();
+            let tx = self.image_protocol_tx.clone();
+            tokio::task::spawn_blocking(move || {
+                let waited = job.queued_at.elapsed();
+                let started = Instant::now();
+                let resize_mode = job.key.resize_mode;
+                // A panicking decoder must still report back, or its worker
+                // slot would stay taken for the rest of the session.
+                let result =
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match &job.source {
+                        ImageProtocolSource::Path(path) => {
+                            build_terminal_image_protocol(&picker, path, job.size, resize_mode)
+                        }
+                        ImageProtocolSource::Bytes(bytes) => {
+                            build_terminal_image_protocol_from_bytes(&picker, bytes, job.size)
+                        }
+                    }))
+                    .unwrap_or_else(|_| Err("image build panicked".to_owned()));
+                let _ = tx.send(ImageProtocolFetchResult {
+                    key: job.key,
+                    result,
+                    elapsed: started.elapsed(),
+                    waited,
+                    priority: job.priority,
+                });
+            });
+        }
     }
 
     fn drain_avatar_preview_fetches(&mut self) -> bool {
@@ -4996,6 +5201,10 @@ impl App {
 
     pub fn draw(&mut self, frame: &mut Frame<'_>) {
         let draw_started = Instant::now();
+        // The grouped Status view holds copies of the updates. Bring it up to
+        // date before the frame opens: once it has, the layout cache assumes
+        // the displayed messages no longer change.
+        self.sync_status_view();
         // Open a draw frame so the message layout cache only hashes the whole
         // history once per draw instead of on every internal lookup.
         self.draw_frame_counter = self.draw_frame_counter.wrapping_add(1);
@@ -5128,6 +5337,9 @@ impl App {
             ),
         );
         self.message_layout_cache.end_frame();
+        // This draw queued the terminal images it is still missing; start
+        // building them now that the full set (and its priorities) is known.
+        self.pump_image_protocol_builds();
         // Keep ticking only while a running animation is actually visible;
         // scrolling it away or closing the chat lets the loop go idle again.
         self.last_animation_draw = self
@@ -5667,7 +5879,19 @@ impl App {
             ConversationPresentationSetting::Slack => message_list::ConversationPresentation::Flat,
             ConversationPresentationSetting::ProviderNative
             | ConversationPresentationSetting::WhatsApp => {
-                message_list::ConversationPresentation::Bubbles
+                // Status updates are mostly portrait photos and clips: give
+                // them previews sized to the pane instead of chat thumbnails.
+                if self
+                    .state
+                    .selected_chat()
+                    .is_some_and(is_whatsapp_status_chat)
+                {
+                    message_list::ConversationPresentation::status_feed(
+                        inner_area(self.state.pane_areas.messages).height,
+                    )
+                } else {
+                    message_list::ConversationPresentation::Bubbles
+                }
             }
         }
     }
@@ -5708,11 +5932,11 @@ impl App {
             .unwrap_or_else(|| "Messages".to_owned());
         let presentation = self.active_message_presentation();
         let message_filter_active = self.message_filter_active();
-        let messages_empty = if message_filter_active {
-            self.state.filtered_messages.is_empty()
-        } else {
-            self.state.messages.is_empty()
-        };
+        let status_grouped = self.status_grouping_active();
+        let messages_empty = self
+            .state
+            .displayed_messages(message_filter_active, status_grouped)
+            .is_empty();
         let line_count_started = Instant::now();
         let total_lines = if messages_empty {
             0
@@ -5725,11 +5949,9 @@ impl App {
             draw_messages_details(self, area),
         );
         let build_started = Instant::now();
-        let messages = if message_filter_active {
-            &self.state.filtered_messages
-        } else {
-            &self.state.messages
-        };
+        let messages = self
+            .state
+            .displayed_messages(message_filter_active, status_grouped);
         let lines = if messages.is_empty() {
             self.state.media_hits.clear();
             self.state.message_hits.clear();
@@ -9433,7 +9655,7 @@ impl App {
         };
         let inner_size = protocol
             .as_ref()
-            .map(Protocol::size)
+            .map(|protocol| protocol.size())
             .unwrap_or(max_inner_size);
         let viewer_area = centered_fixed_rect(
             area,
@@ -9456,12 +9678,19 @@ impl App {
         }
     }
 
+    /// The image viewer's protocol for `path`, fitted into `size`. Built
+    /// ahead of any inline preview.
     fn cached_terminal_image_protocol(
         &mut self,
         path: &Path,
         size: Size,
-    ) -> Option<std::result::Result<Protocol, String>> {
-        let key = self.queue_terminal_image_protocol(path, size, TerminalImageResizeMode::Fit)?;
+    ) -> Option<std::result::Result<Arc<Protocol>, String>> {
+        let key = self.queue_terminal_image_protocol(
+            path,
+            size,
+            TerminalImageResizeMode::Fit,
+            ImageProtocolPriority::Viewer,
+        )?;
         self.image_protocol_cache.get(&key).cloned()
     }
 
@@ -9469,8 +9698,13 @@ impl App {
         &mut self,
         path: &Path,
         size: Size,
-    ) -> Option<std::result::Result<Protocol, String>> {
-        let key = self.queue_terminal_image_protocol(path, size, TerminalImageResizeMode::Scale)?;
+    ) -> Option<std::result::Result<Arc<Protocol>, String>> {
+        let key = self.queue_terminal_image_protocol(
+            path,
+            size,
+            TerminalImageResizeMode::Scale,
+            ImageProtocolPriority::Background,
+        )?;
         self.image_protocol_cache.get(&key).cloned()
     }
 
@@ -9479,7 +9713,7 @@ impl App {
         label_path: &Path,
         bytes: Arc<[u8]>,
         size: Size,
-    ) -> Option<std::result::Result<Protocol, String>> {
+    ) -> Option<std::result::Result<Arc<Protocol>, String>> {
         let key = self.queue_terminal_image_protocol_from_bytes(label_path, bytes, size)?;
         self.image_protocol_cache.get(&key).cloned()
     }
@@ -9790,6 +10024,7 @@ impl App {
         path: &Path,
         size: Size,
         resize_mode: TerminalImageResizeMode,
+        priority: ImageProtocolPriority,
     ) -> Option<ImageProtocolKey> {
         let picker = self.image_picker.as_ref()?;
         if picker.protocol_type() == ProtocolType::Halfblocks {
@@ -9808,25 +10043,12 @@ impl App {
                 .insert(key.clone(), Err("image area is too small".to_owned()));
             return Some(key);
         }
-        if self.image_protocol_cache.contains_key(&key)
-            || !self.pending_image_protocols.insert(key.clone())
-        {
-            return Some(key);
-        }
-
-        let picker = picker.clone();
-        let tx = self.image_protocol_tx.clone();
-        let path = path.to_path_buf();
-        let request_key = key.clone();
-        tokio::task::spawn_blocking(move || {
-            let started = Instant::now();
-            let result = build_terminal_image_protocol(&picker, &path, size, resize_mode);
-            let _ = tx.send(ImageProtocolFetchResult {
-                key: request_key,
-                result,
-                elapsed: started.elapsed(),
-            });
-        });
+        self.request_image_protocol(
+            &key,
+            ImageProtocolSource::Path(path.to_path_buf()),
+            size,
+            priority,
+        );
         Some(key)
     }
 
@@ -9852,31 +10074,24 @@ impl App {
                 .insert(key.clone(), Err("image area is too small".to_owned()));
             return Some(key);
         }
-        if self.image_protocol_cache.contains_key(&key)
-            || !self.pending_image_protocols.insert(key.clone())
-        {
-            return Some(key);
-        }
-
-        let picker = picker.clone();
-        let tx = self.image_protocol_tx.clone();
-        let request_key = key.clone();
-        tokio::task::spawn_blocking(move || {
-            let started = Instant::now();
-            let result = build_terminal_image_protocol_from_bytes(&picker, &bytes, size);
-            let _ = tx.send(ImageProtocolFetchResult {
-                key: request_key,
-                result,
-                elapsed: started.elapsed(),
-            });
-        });
+        self.request_image_protocol(
+            &key,
+            ImageProtocolSource::Bytes(bytes),
+            size,
+            ImageProtocolPriority::Background,
+        );
         Some(key)
     }
 
     fn clear_image_protocol_work(&mut self) {
         self.image_protocol_cache.clear();
         self.pending_image_protocols.clear();
-        while self.image_protocol_rx.try_recv().is_ok() {}
+        self.queued_image_protocols.clear();
+        // Finished builds are discarded but still free their worker. Builds
+        // still running report (and free theirs) through the regular drain.
+        while let Ok(result) = self.image_protocol_rx.try_recv() {
+            self.finish_image_protocol_build(result.priority);
+        }
     }
 
     fn render_halfblock_image(
@@ -14956,11 +15171,7 @@ impl App {
             return;
         }
         let first_unread_id = {
-            let messages = if self.message_filter_active() {
-                &self.state.filtered_messages
-            } else {
-                &self.state.messages
-            };
+            let messages = self.message_source();
             messages
                 .iter()
                 .find(|message| unread_ids.contains(&message.id))
@@ -16110,15 +16321,52 @@ impl App {
     }
 
     fn rebuild_status_view(&mut self) {
-        self.state.status_view = if self.status_grouping_active() {
-            group_status_messages(
+        if self.status_grouping_active() {
+            self.state.status_view = group_status_messages(
                 &self.state.messages,
                 &self.state.status_expanded,
                 &self.unread_message_ids(),
-            )
+            );
+            self.state.status_view_fingerprint = Some(self.status_view_fingerprint());
         } else {
-            Vec::new()
-        };
+            self.state.status_view = Vec::new();
+            self.state.status_view_fingerprint = None;
+        }
+    }
+
+    /// Everything the grouped Status view is derived from. The view holds
+    /// copies of the updates, so anything that changes them after the last
+    /// regroup (a new update, a finished media download, a resolved contact
+    /// name) has to show up here.
+    fn status_view_fingerprint(&self) -> u64 {
+        let mut hasher = DefaultHasher::new();
+        message_list::messages_layout_hash(&self.state.messages).hash(&mut hasher);
+        for message in &self.state.messages {
+            message.sender.avatar.hash(&mut hasher);
+        }
+        let mut expanded: Vec<&Arc<str>> = self.state.status_expanded.iter().collect();
+        expanded.sort_unstable();
+        expanded.hash(&mut hasher);
+        self.state
+            .selected_chat()
+            .map(|chat| chat.unread_count)
+            .hash(&mut hasher);
+        hasher.finish()
+    }
+
+    /// Regroups the Status view when its inputs changed since the last
+    /// regroup. Bounded in-memory work: one hash pass over the loaded
+    /// updates, and a regroup only when that hash moved.
+    fn sync_status_view(&mut self) {
+        if !self.status_grouping_active() {
+            if self.state.status_view_fingerprint.is_some() || !self.state.status_view.is_empty() {
+                self.rebuild_status_view();
+            }
+            return;
+        }
+        if self.state.status_view_fingerprint != Some(self.status_view_fingerprint()) {
+            self.rebuild_status_view();
+        }
     }
 
     /// Enter on a person's row in the Status view: toggles expansion and, on
@@ -16167,13 +16415,8 @@ impl App {
     }
 
     fn message_source(&self) -> &[Message] {
-        if self.message_filter_active() {
-            &self.state.filtered_messages
-        } else if self.status_grouping_active() {
-            &self.state.status_view
-        } else {
-            &self.state.messages
-        }
+        self.state
+            .displayed_messages(self.message_filter_active(), self.status_grouping_active())
     }
 
     fn message_by_id(&self, message_id: &MessageId) -> Option<&Message> {
@@ -18938,11 +19181,9 @@ impl App {
     fn cached_message_line_count(&mut self) -> usize {
         let content_width = self.message_content_width();
         let presentation = self.active_message_presentation();
-        let messages = if self.message_filter_active() {
-            &self.state.filtered_messages
-        } else {
-            &self.state.messages
-        };
+        let messages = self
+            .state
+            .displayed_messages(self.message_filter_active(), self.status_grouping_active());
         message_list::cached_message_line_count(
             messages,
             content_width,
@@ -18966,11 +19207,9 @@ impl App {
         }
         let content_width = self.message_content_width();
         let presentation = self.active_message_presentation();
-        let messages = if self.message_filter_active() {
-            &self.state.filtered_messages
-        } else {
-            &self.state.messages
-        };
+        let messages = self
+            .state
+            .displayed_messages(self.message_filter_active(), self.status_grouping_active());
         message_list::cached_message_anchor_at_line(
             messages,
             content_width,
@@ -19005,11 +19244,9 @@ impl App {
     fn message_start_line(&mut self, message_id: &MessageId) -> Option<usize> {
         let content_width = self.message_content_width();
         let presentation = self.active_message_presentation();
-        let messages = if self.message_filter_active() {
-            &self.state.filtered_messages
-        } else {
-            &self.state.messages
-        };
+        let messages = self
+            .state
+            .displayed_messages(self.message_filter_active(), self.status_grouping_active());
         message_list::cached_message_start_line(
             messages,
             content_width,
@@ -20562,10 +20799,14 @@ fn outbound_media_supported(capabilities: &OutboundCapabilities) -> bool {
 /// several presentation sizes (inline preview, focused view); decoding a
 /// large photo can cost hundreds of milliseconds, so the second request
 /// reuses the decode and only pays for the resize.
-const DECODED_IMAGE_CACHE_CAPACITY: usize = 2;
+const DECODED_IMAGE_CACHE_CAPACITY: usize = 8;
 /// Decoded images larger than this (estimated RGBA bytes) are not cached to
 /// bound worst-case memory usage.
 const DECODED_IMAGE_CACHE_MAX_BYTES: u64 = 64 * 1024 * 1024;
+/// Upper bound on the pixel data the cache holds across all entries. A
+/// screenful of chat photos (about 6 MB each decoded) fits, so opening one
+/// in the viewer reuses the decode its inline preview already paid for.
+const DECODED_IMAGE_CACHE_TOTAL_BYTES: usize = 96 * 1024 * 1024;
 
 struct DecodedImageCacheEntry {
     path: PathBuf,
@@ -20613,6 +20854,14 @@ fn decode_image_with_shared_cache(path: &Path) -> std::result::Result<image::Dyn
             image: image.clone(),
         });
         cache.truncate(DECODED_IMAGE_CACHE_CAPACITY);
+        // Evict least recently decoded images until the pixel data fits the
+        // budget; the image just decoded always stays.
+        let mut held: usize = cache.iter().map(|entry| entry.image.as_bytes().len()).sum();
+        while held > DECODED_IMAGE_CACHE_TOTAL_BYTES && cache.len() > 1 {
+            if let Some(evicted) = cache.pop_back() {
+                held = held.saturating_sub(evicted.image.as_bytes().len());
+            }
+        }
     }
     Ok(image)
 }
@@ -32211,6 +32460,297 @@ mod tests {
         assert!(!app.status_grouping_active());
         assert_eq!(app.message_source().len(), 1);
         assert_eq!(app.message_source()[0].id.as_ref(), "a1");
+        Ok(())
+    }
+
+    /// The messages pane draws the grouped view, not the raw updates, and
+    /// the grouped view follows updates that change behind its back.
+    #[tokio::test]
+    async fn status_chat_draws_one_row_per_person_and_follows_new_updates() -> Result<()> {
+        let account_id: ProviderId = Arc::from("whatsapp:status-draw");
+        let chat = test_chat(
+            &account_id,
+            Platform::WhatsApp,
+            "whatsapp:status@broadcast",
+            "Status",
+            ChatKind::Direct,
+        );
+        let account = Account {
+            id: account_id.clone(),
+            platform: Platform::WhatsApp,
+            display_name: Arc::from("WhatsApp"),
+            avatar: None,
+        };
+        let provider = StaticTestProvider::with_account(
+            account,
+            vec![chat.clone()],
+            Vec::new(),
+            OutboundCapabilities::all(),
+        );
+        let mut app = test_app_with_providers(vec![Arc::new(provider)]).await?;
+        let missing = Path::new("/nonexistent/status-draw-photo.jpg");
+        app.state.messages = vec![
+            status_test_message(&chat, "m1", "Maria", status_test_photo("draw-p1", missing)),
+            status_test_message(&chat, "a1", "Andrei", Content::Text(Arc::from("hello"))),
+            status_test_message(&chat, "m2", "Maria", status_test_photo("draw-p2", missing)),
+        ];
+        app.apply_message_filter();
+
+        let mut terminal = Terminal::new(TestBackend::new(140, 50))?;
+        let mut draw = |app: &mut App| -> Result<String> {
+            terminal.draw(|frame| app.draw(frame))?;
+            Ok(buffer_text(terminal.backend().buffer()))
+        };
+
+        // Collapsed: one summary row per person and none of their photos.
+        let content = draw(&mut app)?;
+        assert!(content.contains("2 updates · 2 photos"), "{content}");
+        assert!(content.contains("1 update · 1 text"), "{content}");
+        assert!(!content.contains("no local image"), "{content}");
+        let rows: Vec<&str> = app
+            .state
+            .message_hits
+            .iter()
+            .map(|hit| hit.message_id.as_ref())
+            .collect();
+        let maria = status_group_key(&app.state.messages[0]);
+        let andrei = status_group_key(&app.state.messages[1]);
+        assert_eq!(
+            rows,
+            vec![
+                status_group_id(&andrei).as_ref(),
+                status_group_id(&maria).as_ref()
+            ],
+            "the pane lists people, not individual updates"
+        );
+
+        // Expanding Maria shows her photos below her row.
+        app.state.selected_message_id = Some(status_group_id(&maria));
+        app.open_action_menu();
+        let content = draw(&mut app)?;
+        assert!(content.contains("\u{25be} 2 updates"), "{content}");
+        assert!(content.contains("no local image"), "{content}");
+        assert_eq!(app.message_source().len(), 4);
+
+        // An update that arrives without going through the filter path (the
+        // grouped view holds copies) is picked up by the next draw.
+        app.state.messages.push(status_test_message(
+            &chat,
+            "i1",
+            "Ioana",
+            Content::Text(Arc::from("good morning")),
+        ));
+        draw(&mut app)?;
+        let ioana = status_group_key(&app.state.messages[3]);
+        let listed: Vec<&str> = app
+            .message_source()
+            .iter()
+            .map(|message| message.id.as_ref())
+            .collect();
+        assert_eq!(
+            listed,
+            vec![
+                status_group_id(&andrei).as_ref(),
+                status_group_id(&maria).as_ref(),
+                "m1",
+                "m2",
+                status_group_id(&ioana).as_ref(),
+            ]
+        );
+
+        // Collapsing Maria again brings every person back on screen.
+        app.open_action_menu();
+        let content = draw(&mut app)?;
+        assert!(content.contains("Ioana"), "{content}");
+        assert!(!content.contains("no local image"), "{content}");
+        assert_eq!(app.state.message_hits.len(), 3);
+        Ok(())
+    }
+
+    /// Status photos get previews sized to the pane; ordinary chats keep
+    /// the compact thumbnail.
+    #[tokio::test]
+    async fn status_chat_uses_the_large_media_presentation() -> Result<()> {
+        let account_id: ProviderId = Arc::from("whatsapp:status-presentation");
+        let status = test_chat(
+            &account_id,
+            Platform::WhatsApp,
+            "whatsapp:status@broadcast",
+            "Status",
+            ChatKind::Direct,
+        );
+        let account = Account {
+            id: account_id.clone(),
+            platform: Platform::WhatsApp,
+            display_name: Arc::from("WhatsApp"),
+            avatar: None,
+        };
+        let provider = StaticTestProvider::with_account(
+            account,
+            vec![status],
+            Vec::new(),
+            OutboundCapabilities::all(),
+        );
+        let mut app = test_app_with_providers(vec![Arc::new(provider)]).await?;
+        app.state.pane_areas.messages = Rect::new(0, 0, 100, 42);
+        assert_eq!(
+            app.active_message_presentation(),
+            message_list::ConversationPresentation::status_feed(40)
+        );
+        assert_ne!(
+            app.active_message_presentation(),
+            message_list::ConversationPresentation::Bubbles
+        );
+
+        // Forcing the Slack layout everywhere still wins.
+        app.settings.conversation_presentation = ConversationPresentationSetting::Slack;
+        assert_eq!(
+            app.active_message_presentation(),
+            message_list::ConversationPresentation::Flat
+        );
+        Ok(())
+    }
+
+    fn kitty_test_picker() -> Picker {
+        let mut picker = Picker::halfblocks();
+        picker.set_protocol_type(ProtocolType::Kitty);
+        picker
+    }
+
+    async fn drain_image_protocol_builds(app: &mut App) {
+        for _ in 0..400 {
+            app.drain_image_protocol_fetches();
+            if app.pending_image_protocols.is_empty() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        panic!(
+            "image builds did not finish: {} pending",
+            app.pending_image_protocols.len()
+        );
+    }
+
+    /// Terminal-image builds are bounded, the viewer's image jumps the
+    /// queue, and requests the latest draw dropped are never built.
+    #[tokio::test]
+    async fn image_protocol_builds_are_bounded_viewer_first_and_drop_stale_requests() -> Result<()>
+    {
+        let mut app = test_app_with_providers(Vec::new()).await?;
+        app.image_picker = Some(kitty_test_picker());
+        let dir = tempfile::tempdir()?;
+        let photos: Vec<PathBuf> = (0..7)
+            .map(|index| {
+                let path = dir.path().join(format!("photo-{index}.png"));
+                image::RgbImage::from_pixel(32, 32, image::Rgb([index as u8 * 30, 80, 160]))
+                    .save(&path)
+                    .expect("write test photo");
+                path
+            })
+            .collect();
+        let inline = Size::new(12, 6);
+        let viewer = Size::new(40, 20);
+
+        // Phase 1: a draw asks for six inline previews, then the viewer's
+        // image. Nothing is ready, and nothing is built inside the draw.
+        app.draw_frame_counter = 1;
+        for path in &photos[..6] {
+            assert!(
+                app.cached_scaled_terminal_image_protocol(path, inline)
+                    .is_none()
+            );
+        }
+        assert!(
+            app.cached_terminal_image_protocol(&photos[6], viewer)
+                .is_none()
+        );
+        assert_eq!(app.queued_image_protocols.len(), 7);
+        assert_eq!(app.running_image_protocols, 0);
+
+        // The viewer's image starts first although it was requested last,
+        // and the previews never take every worker.
+        app.pump_image_protocol_builds();
+        assert_eq!(app.running_image_protocols, IMAGE_PROTOCOL_BUILDS_IN_FLIGHT);
+        assert_eq!(
+            app.running_background_image_protocols,
+            IMAGE_PROTOCOL_BACKGROUND_BUILDS_IN_FLIGHT
+        );
+        assert!(
+            app.queued_image_protocols
+                .iter()
+                .all(|queued| queued.priority == ImageProtocolPriority::Background),
+            "the viewer request must not wait behind inline previews"
+        );
+        let waiting: Vec<&Path> = app
+            .queued_image_protocols
+            .iter()
+            .map(|queued| queued.key.path.as_path())
+            .collect();
+        assert_eq!(
+            waiting,
+            vec![
+                photos[3].as_path(),
+                photos[4].as_path(),
+                photos[5].as_path()
+            ],
+            "previews build top-down"
+        );
+        // Asking again while queued or building does not queue a duplicate.
+        assert!(
+            app.cached_scaled_terminal_image_protocol(&photos[0], inline)
+                .is_none()
+        );
+        assert!(
+            app.cached_scaled_terminal_image_protocol(&photos[5], inline)
+                .is_none()
+        );
+        assert_eq!(app.queued_image_protocols.len(), 3);
+
+        // Phase 2: completions drain, free workers pick up the rest, and
+        // every image ends up cached.
+        drain_image_protocol_builds(&mut app).await;
+        assert_eq!(app.running_image_protocols, 0);
+        assert_eq!(app.running_background_image_protocols, 0);
+        assert!(app.queued_image_protocols.is_empty());
+        for path in &photos[..6] {
+            assert!(matches!(
+                app.cached_scaled_terminal_image_protocol(path, inline),
+                Some(Ok(_))
+            ));
+        }
+        assert!(matches!(
+            app.cached_terminal_image_protocol(&photos[6], viewer),
+            Some(Ok(_))
+        ));
+
+        // A draw queues previews at a new size; the next draw (the user
+        // scrolled on) only still wants one of them. The others are dropped
+        // unbuilt and can be requested again later.
+        let resized = Size::new(20, 10);
+        app.stale_image_protocols = 0;
+        app.draw_frame_counter = 2;
+        for path in &photos[..5] {
+            assert!(
+                app.cached_scaled_terminal_image_protocol(path, resized)
+                    .is_none()
+            );
+        }
+        app.draw_frame_counter = 3;
+        assert!(
+            app.cached_scaled_terminal_image_protocol(&photos[2], resized)
+                .is_none()
+        );
+        app.pump_image_protocol_builds();
+        assert_eq!(app.stale_image_protocols, 4);
+        assert!(app.queued_image_protocols.is_empty());
+        assert_eq!(app.running_image_protocols, 1);
+        assert_eq!(app.pending_image_protocols.len(), 1);
+        drain_image_protocol_builds(&mut app).await;
+        assert!(matches!(
+            app.cached_scaled_terminal_image_protocol(&photos[2], resized),
+            Some(Ok(_))
+        ));
+        assert_eq!(app.image_protocol_cache.len(), 8);
         Ok(())
     }
 

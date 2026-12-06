@@ -46,10 +46,69 @@ const SLACK_MESSAGE_SPACER_LINES: usize = 1;
 /// Label shown next to messages whose text was edited after sending.
 const EDITED_MARKER: &str = "edited";
 
+/// Photo/video previews in the WhatsApp Status feed may grow up to this many
+/// cells wide and rows tall: there the media is the message, and the regular
+/// chat thumbnail renders a portrait status photo only ~9 cells wide.
+const STATUS_FEED_MEDIA_MAX_WIDTH: u16 = 64;
+const STATUS_FEED_MEDIA_MAX_ROWS: u16 = 24;
+/// The preview height follows the pane in steps of this many rows, so small
+/// pane changes (the compose box growing a line) keep the decoded previews.
+const STATUS_FEED_MEDIA_ROW_STEP: u16 = 4;
+/// Rows left for the person's row, the bubble header and the card borders
+/// when sizing a status preview to the pane.
+const STATUS_FEED_CHROME_ROWS: u16 = 6;
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ConversationPresentation {
     Bubbles,
     Flat,
+    /// Bubbles with enlarged photo and video previews, `media_rows` tall.
+    /// Build it with [`ConversationPresentation::status_feed`].
+    StatusFeed {
+        media_rows: u16,
+    },
+}
+
+impl ConversationPresentation {
+    /// Status feed layout for a messages pane with `viewport_rows` rows of
+    /// content: previews as tall as fits, within the feed's limits.
+    pub fn status_feed(viewport_rows: u16) -> Self {
+        let fitting = viewport_rows.saturating_sub(STATUS_FEED_CHROME_ROWS);
+        let stepped = fitting / STATUS_FEED_MEDIA_ROW_STEP * STATUS_FEED_MEDIA_ROW_STEP;
+        Self::StatusFeed {
+            media_rows: stepped.clamp(MEDIA_PREVIEW_ROWS, STATUS_FEED_MEDIA_MAX_ROWS),
+        }
+    }
+
+    fn uses_bubbles(self) -> bool {
+        self != Self::Flat
+    }
+
+    /// Preview rows reserved for a photo or sticker.
+    fn photo_rows(self) -> u16 {
+        match self {
+            Self::Bubbles | Self::Flat => MEDIA_PREVIEW_ROWS,
+            Self::StatusFeed { media_rows } => media_rows,
+        }
+    }
+
+    /// Preview rows reserved for a video poster or looping clip.
+    fn video_rows(self) -> u16 {
+        match self {
+            Self::Bubbles | Self::Flat => VIDEO_PREVIEW_ROWS,
+            Self::StatusFeed { media_rows } => media_rows.max(VIDEO_PREVIEW_ROWS),
+        }
+    }
+
+    /// Widest a photo or video card may get for a pane `content_width` wide.
+    fn visual_media_width(self, content_width: u16) -> u16 {
+        match self {
+            Self::Bubbles | Self::Flat => media_card_width(content_width),
+            Self::StatusFeed { .. } => bubble_inner_width(content_width)
+                .min(STATUS_FEED_MEDIA_MAX_WIDTH as usize)
+                .max(1) as u16,
+        }
+    }
 }
 
 pub struct MessageListProps<'a> {
@@ -854,7 +913,8 @@ fn build_message_lines_from_layout_cache(
     }
 }
 
-fn messages_layout_hash(messages: &[Message]) -> u64 {
+/// Hash of everything about `messages` that affects how they are laid out.
+pub fn messages_layout_hash(messages: &[Message]) -> u64 {
     let mut hasher = DefaultHasher::new();
     messages.len().hash(&mut hasher);
     for message in messages {
@@ -2288,7 +2348,7 @@ fn poll_card_lines(
     start_line: usize,
     message_id: Option<&Arc<str>>,
 ) -> Vec<Line<'static>> {
-    let bubbles = context.presentation == ConversationPresentation::Bubbles;
+    let bubbles = context.presentation.uses_bubbles();
     let max_inner = if bubbles {
         bubble_inner_width(context.content_width)
     } else {
@@ -2332,7 +2392,7 @@ fn poll_card_line_count(
     content_width: u16,
     presentation: ConversationPresentation,
 ) -> usize {
-    let bubbles = presentation == ConversationPresentation::Bubbles;
+    let bubbles = presentation.uses_bubbles();
     let max_inner = if bubbles {
         bubble_inner_width(content_width)
     } else {
@@ -2515,7 +2575,9 @@ fn text_content_lines(
     presentation: ConversationPresentation,
 ) -> Vec<Line<'static>> {
     match presentation {
-        ConversationPresentation::Bubbles => text_bubble_lines(text, content_width, accent),
+        ConversationPresentation::Bubbles | ConversationPresentation::StatusFeed { .. } => {
+            text_bubble_lines(text, content_width, accent)
+        }
         ConversationPresentation::Flat => text_flat_lines(text, content_width, accent),
     }
 }
@@ -3416,12 +3478,14 @@ fn media_card_lines(
     // filename rows and shrink the card so the border hugs the image's form
     // factor. Other media (files, voice notes) keep the descriptive rows.
     let (preview_rows, card_width, source, error, _ready) = if visual {
-        let max_width = media_card_width(context.content_width);
+        let max_width = context
+            .presentation
+            .visual_media_width(context.content_width);
         let (rows, source, error, _ready) = media_preview_rows(
             media,
             context,
             max_width,
-            MEDIA_PREVIEW_ROWS,
+            context.presentation.photo_rows(),
             accent.fg.unwrap_or(Color::DarkGray),
         );
         let trimmed: Vec<Vec<Span<'static>>> =
@@ -3536,7 +3600,7 @@ fn media_card_lines(
 /// card (type badge, name, size, open action) instead of an empty preview box.
 /// Image files sent as documents keep the preview card.
 fn uses_document_card(media: &chat_core::Media, presentation: ConversationPresentation) -> bool {
-    presentation == ConversationPresentation::Bubbles && !media.mime_type.starts_with("image/")
+    presentation.uses_bubbles() && !media.mime_type.starts_with("image/")
 }
 
 const DOCUMENT_CARD_MIN_WIDTH: u16 = 24;
@@ -4053,9 +4117,12 @@ fn video_card_lines(
     let gif = info.as_deref().is_some_and(VideoInfo::is_gif_like);
     let flat = context.presentation == ConversationPresentation::Flat;
     let accent = media_card_accent(accent);
-    let card_width = media_card_width(context.content_width);
+    let card_width = context
+        .presentation
+        .visual_media_width(context.content_width);
+    let preview_rows = context.presentation.video_rows();
     let animated = match info.as_deref() {
-        Some(info) if gif => animated_frame_source(info, context, card_width, VIDEO_PREVIEW_ROWS),
+        Some(info) if gif => animated_frame_source(info, context, card_width, preview_rows),
         _ => None,
     };
     let source = animated.or_else(|| video_preview_source(media, info.as_deref()));
@@ -4065,7 +4132,7 @@ fn video_card_lines(
         "no preview",
         context,
         card_width,
-        VIDEO_PREVIEW_ROWS,
+        preview_rows,
         accent.fg.unwrap_or(Color::DarkGray),
     );
     let has_image = ready && error.is_none() && source.is_some();
@@ -4154,16 +4221,17 @@ fn video_card_line_count(
     content_width: u16,
     presentation: ConversationPresentation,
 ) -> usize {
+    let card_width = presentation.visual_media_width(content_width);
     let caption = visible_media_caption(media)
-        .map(|caption| wrap_markdown_text(caption, media_card_width(content_width) as usize).len())
+        .map(|caption| wrap_markdown_text(caption, card_width as usize).len())
         .unwrap_or_default();
     let chrome = match presentation {
         // Top border, title row, bottom border.
-        ConversationPresentation::Bubbles => 3,
+        ConversationPresentation::Bubbles | ConversationPresentation::StatusFeed { .. } => 3,
         // Title row only.
         ConversationPresentation::Flat => 1,
     };
-    chrome + VIDEO_PREVIEW_ROWS as usize + caption
+    chrome + presentation.video_rows() as usize + caption
 }
 
 type PreviewRowsResult = (
@@ -5762,7 +5830,9 @@ fn text_content_line_count(
     presentation: ConversationPresentation,
 ) -> usize {
     match presentation {
-        ConversationPresentation::Bubbles => text_bubble_line_count(text, content_width),
+        ConversationPresentation::Bubbles | ConversationPresentation::StatusFeed { .. } => {
+            text_bubble_line_count(text, content_width)
+        }
         ConversationPresentation::Flat => wrap_text(text, flat_text_width(content_width)).len(),
     }
 }
@@ -5814,10 +5884,14 @@ fn media_card_line_count(
 ) -> usize {
     let caption = media_caption_line_count(media, content_width, presentation, visual);
     match presentation {
-        ConversationPresentation::Bubbles => {
+        ConversationPresentation::Bubbles | ConversationPresentation::StatusFeed { .. } => {
             // Two border rows plus, for non-visual media, a label and filename row.
-            let chrome = if visual { 2 } else { 4 };
-            chrome + MEDIA_PREVIEW_ROWS as usize + caption
+            let (chrome, rows) = if visual {
+                (2, presentation.photo_rows())
+            } else {
+                (4, MEDIA_PREVIEW_ROWS)
+            };
+            chrome + rows as usize + caption
         }
         ConversationPresentation::Flat => 1 + MEDIA_PREVIEW_ROWS as usize + 1 + caption,
     }
@@ -5833,8 +5907,14 @@ fn media_caption_line_count(
         return 0;
     };
     let card_width = match presentation {
-        ConversationPresentation::Bubbles if visual => media_card_width(content_width),
-        ConversationPresentation::Bubbles | ConversationPresentation::Flat => {
+        ConversationPresentation::Bubbles | ConversationPresentation::StatusFeed { .. }
+            if visual =>
+        {
+            presentation.visual_media_width(content_width)
+        }
+        ConversationPresentation::Bubbles
+        | ConversationPresentation::StatusFeed { .. }
+        | ConversationPresentation::Flat => {
             media_card_width_for_media(media, content_width, MEDIA_PREVIEW_ROWS, "")
         }
     };
@@ -5884,7 +5964,9 @@ fn generic_card_line_count(
     presentation: ConversationPresentation,
 ) -> usize {
     let card_width = match presentation {
-        ConversationPresentation::Bubbles => link_preview_card_width(content_width) as usize,
+        ConversationPresentation::Bubbles | ConversationPresentation::StatusFeed { .. } => {
+            link_preview_card_width(content_width) as usize
+        }
         ConversationPresentation::Flat => flat_text_width(content_width),
     };
     // Image attachment cards hide their filename (`title`) and `url` in the
@@ -5919,7 +6001,9 @@ fn generic_card_line_count(
         );
 
     match presentation {
-        ConversationPresentation::Bubbles => content_lines + 2,
+        ConversationPresentation::Bubbles | ConversationPresentation::StatusFeed { .. } => {
+            content_lines + 2
+        }
         ConversationPresentation::Flat => content_lines,
     }
 }
@@ -5941,7 +6025,7 @@ fn link_preview_card_line_count_for_image(
     presentation: ConversationPresentation,
 ) -> usize {
     match presentation {
-        ConversationPresentation::Bubbles => {
+        ConversationPresentation::Bubbles | ConversationPresentation::StatusFeed { .. } => {
             4 + usize::from(has_description)
                 + usize::from(has_image) * LINK_PREVIEW_THUMBNAIL_ROWS as usize
         }
@@ -8656,6 +8740,14 @@ mod tests {
         content: &Content,
         cache: &mut MediaPreviewCache,
     ) -> (Vec<Line<'static>>, Vec<MediaHit>, Vec<MediaPreviewRequest>) {
+        render_content_with_presentation(content, cache, ConversationPresentation::Bubbles)
+    }
+
+    fn render_content_with_presentation(
+        content: &Content,
+        cache: &mut MediaPreviewCache,
+        presentation: ConversationPresentation,
+    ) -> (Vec<Line<'static>>, Vec<MediaHit>, Vec<MediaPreviewRequest>) {
         let mut media_hits = Vec::new();
         let mut link_preview_requests = Vec::new();
         let mut media_preview_requests = Vec::new();
@@ -8674,7 +8766,7 @@ mod tests {
             media_preview_requests: &mut media_preview_requests,
             theme: Theme::default(),
             previous_sender: None,
-            presentation: ConversationPresentation::Bubbles,
+            presentation,
             reply_previews: &reply_previews,
             thread_summaries: &thread_summaries,
             thread_unread: &thread_unread,
@@ -9019,6 +9111,84 @@ mod tests {
         assert_eq!(
             content_preview_text(&Content::Video(media.clone())),
             "launch-demo.mp4"
+        );
+    }
+
+    #[test]
+    fn status_feed_preview_height_follows_the_pane_in_steps() {
+        let rows = |viewport| match ConversationPresentation::status_feed(viewport) {
+            ConversationPresentation::StatusFeed { media_rows } => media_rows,
+            other => panic!("expected a status feed, got {other:?}"),
+        };
+        // Tall panes get the largest preview; it never outgrows the pane.
+        assert_eq!(rows(60), STATUS_FEED_MEDIA_MAX_ROWS);
+        assert_eq!(rows(30), 24);
+        assert_eq!(rows(21), 12);
+        // A pane too small for more falls back to the chat thumbnail size.
+        assert_eq!(rows(10), MEDIA_PREVIEW_ROWS);
+        assert_eq!(rows(0), MEDIA_PREVIEW_ROWS);
+        // One compose line more or less does not change the preview size.
+        assert_eq!(rows(34), rows(35));
+    }
+
+    /// A portrait status photo is a thumbnail in a chat but fills the
+    /// preview height of the Status feed, and the line-count pass agrees
+    /// with the rendered card before and after the decode lands.
+    #[test]
+    fn status_feed_renders_portrait_photos_larger_than_chat_thumbnails() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let photo = dir.path().join("status.jpg");
+        write_test_jpeg(&photo, 90, 160);
+        let media = chat_core::Media {
+            id: arc_str("status-photo"),
+            file_name: arc_str("status.jpg"),
+            mime_type: arc_str("image/jpeg"),
+            size_bytes: Some(2048),
+            caption: None,
+            local_path: Some(photo),
+            thumbnail: None,
+        };
+        let content = Content::Image(media.clone());
+        let feed = ConversationPresentation::StatusFeed { media_rows: 24 };
+        let image_width = |hits: &[MediaHit]| hits[0].preview_end_col - hits[0].preview_start_col;
+        let image_rows = |hits: &[MediaHit]| hits[0].end_line - hits[0].start_line + 1;
+
+        let mut chat_cache = MediaPreviewCache::default();
+        let (_, _, requests) = render_content(&content, &mut chat_cache);
+        complete_preview_requests(&mut chat_cache, requests);
+        let (chat_lines, chat_hits, _) = render_content(&content, &mut chat_cache);
+        assert_eq!(image_rows(&chat_hits), MEDIA_PREVIEW_ROWS as usize);
+
+        // Phase 1: nothing decoded yet. The placeholder already reserves the
+        // full preview height, so the decode cannot shift the layout.
+        let mut cache = MediaPreviewCache::default();
+        let (lines, hits, requests) = render_content_with_presentation(&content, &mut cache, feed);
+        assert!(rendered_lines(&lines).join("\n").contains("loading image"));
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].key.rows, 24);
+        assert_eq!(image_rows(&hits), 24);
+        assert_eq!(lines.len(), media_card_line_count(&media, 90, feed, true));
+
+        // Phase 2: the decode lands and the card hugs the photo.
+        complete_preview_requests(&mut cache, requests);
+        let (lines, hits, requests) = render_content_with_presentation(&content, &mut cache, feed);
+        assert!(requests.is_empty());
+        assert!(!rendered_lines(&lines).join("\n").contains("loading image"));
+        assert_eq!(image_rows(&hits), 24);
+        assert_eq!(lines.len(), media_card_line_count(&media, 90, feed, true));
+        assert_eq!(lines.len(), chat_lines.len() + 16);
+        assert!(
+            image_width(&hits) >= 3 * image_width(&chat_hits) - 3,
+            "status photo {} cells wide, chat thumbnail {}",
+            image_width(&hits),
+            image_width(&chat_hits)
+        );
+
+        // Videos get the same height; other layouts keep their sizes.
+        let video = hashed_video_media(dir.path(), None);
+        assert_eq!(
+            video_card_line_count(&video, 90, feed),
+            video_card_line_count(&video, 90, ConversationPresentation::Bubbles) + 12
         );
     }
 }

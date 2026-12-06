@@ -15,6 +15,14 @@ members = [
 # part of the workspace build/test graph.
 exclude = ["packaging/crates-io"]
 
+# Dev builds are used day to day, and image work (JPEG decode, resize,
+# terminal-image encode) lives entirely in dependencies: unoptimized, one
+# 1600x1200 photo costs ~750 ms to prepare instead of ~20 ms. Optimize
+# dependencies only; the workspace crates stay unoptimized and quick to
+# rebuild.
+[profile.dev.package."*"]
+opt-level = 3
+
 [workspace.package]
 edition = "2024"
 version = "0.6.1"
