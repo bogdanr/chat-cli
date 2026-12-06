@@ -25,7 +25,7 @@ opt-level = 3
 
 [workspace.package]
 edition = "2024"
-version = "0.6.1"
+version = "0.7.0"
 license = "GPL-3.0-only"
 repository = "https://github.com/bogdanr/chat-cli"
 
