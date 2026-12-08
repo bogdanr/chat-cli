@@ -1258,6 +1258,8 @@ struct ImageViewer {
 enum TerminalImageResizeMode {
     Fit,
     Scale,
+    /// Crop (centered) to fill the whole area, for album tiles.
+    Cover,
 }
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
@@ -6306,6 +6308,7 @@ impl App {
                 path,
                 width: thumb.width,
                 rows: thumb.height,
+                cover: false,
             };
             match self.media_preview_cache.get(&key) {
                 Some(Ok(rows)) => Some(rows.clone()),
@@ -7315,6 +7318,7 @@ impl App {
                     path: path.to_path_buf(),
                     width: area.width.saturating_sub(4).clamp(1, 16),
                     rows: 6,
+                    cover: false,
                 };
                 match self.media_preview_cache.get(&key) {
                     Some(Ok(rows)) => Some(rows.clone()),
@@ -9694,15 +9698,23 @@ impl App {
         self.image_protocol_cache.get(&key).cloned()
     }
 
-    fn cached_scaled_terminal_image_protocol(
+    /// An inline preview's protocol for `path`: scaled to fit inside `size`,
+    /// or cropped to fill it when `cover` is set (album tiles).
+    fn cached_inline_terminal_image_protocol(
         &mut self,
         path: &Path,
         size: Size,
+        cover: bool,
     ) -> Option<std::result::Result<Arc<Protocol>, String>> {
+        let resize_mode = if cover {
+            TerminalImageResizeMode::Cover
+        } else {
+            TerminalImageResizeMode::Scale
+        };
         let key = self.queue_terminal_image_protocol(
             path,
             size,
-            TerminalImageResizeMode::Scale,
+            resize_mode,
             ImageProtocolPriority::Background,
         )?;
         self.image_protocol_cache.get(&key).cloned()
@@ -9785,21 +9797,15 @@ impl App {
                 continue;
             }
             let preview_area = Rect::new(preview_start_x, start_y, preview_width, height);
-            if let Some(Ok(protocol)) = self.cached_scaled_terminal_image_protocol(
+            if let Some(Ok(protocol)) = self.cached_inline_terminal_image_protocol(
                 &hit.path,
                 Size::new(preview_area.width, preview_area.height),
+                hit.cover,
             ) {
-                let clear_start_x = content_area.x.saturating_add(hit.start_col);
-                let clear_end_x = content_area
-                    .x
-                    .saturating_add(hit.end_col.min(content_area.width));
-                let clear_width = clear_end_x.saturating_sub(clear_start_x);
-                let clear_area = if clear_width > 0 {
-                    Rect::new(clear_start_x, start_y, clear_width, height)
-                } else {
-                    preview_area
-                };
-                frame.render_widget(Clear, clear_area);
+                // Clear only the cells the image may cover. The hit's click
+                // area is wider: it includes the card's side borders, which
+                // must stay on screen.
+                frame.render_widget(Clear, preview_area);
 
                 let protocol_size = protocol.size();
                 let image_width = protocol_size.width.min(preview_area.width).max(1);
@@ -10111,6 +10117,7 @@ impl App {
             path: path.to_path_buf(),
             width: preview_width,
             rows: preview_rows,
+            cover: false,
         };
         let preview = match self.media_preview_cache.get(&key) {
             Some(Ok(rows)) => Some(Ok(rows.clone())),
@@ -20875,10 +20882,21 @@ fn build_terminal_image_protocol(
     if size.width == 0 || size.height == 0 {
         return Err("image area is too small".to_owned());
     }
-    let image = decode_image_with_shared_cache(path)?;
+    let mut image = decode_image_with_shared_cache(path)?;
     let resize = match resize_mode {
         TerminalImageResizeMode::Fit => Resize::Fit(Some(FilterType::Triangle)),
         TerminalImageResizeMode::Scale => Resize::Scale(Some(FilterType::Triangle)),
+        TerminalImageResizeMode::Cover => {
+            // Crop to the area's exact pixel size first; the protocol then
+            // has nothing left to scale.
+            let font = picker.font_size();
+            image = image.resize_to_fill(
+                u32::from(size.width) * u32::from(font.width.max(1)),
+                u32::from(size.height) * u32::from(font.height.max(1)),
+                FilterType::Triangle,
+            );
+            Resize::Fit(Some(FilterType::Triangle))
+        }
     };
     picker
         .new_protocol(image, size, resize)
@@ -21107,13 +21125,14 @@ fn draw_chat_list_details(app: &App, area: Rect) -> String {
 
 fn draw_messages_details(app: &App, area: Rect) -> String {
     format!(
-        "area={}x{} messages={} scroll={} selected_message={} media_hits={} link_cache={}",
+        "area={}x{} messages={} scroll={} selected_message={} media_hits={} album_tiles={} link_cache={}",
         area.width,
         area.height,
         app.state.messages.len(),
         app.state.message_scroll,
         app.state.selected_message_id.as_deref().unwrap_or("none"),
         app.state.media_hits.len(),
+        app.state.media_hits.iter().filter(|hit| hit.cover).count(),
         app.link_metadata_cache.len()
     )
 }
@@ -32631,6 +32650,96 @@ mod tests {
         );
     }
 
+    /// The terminal-image overlay draws inside a card's frame: the side
+    /// borders stay on screen for single photos and album tiles, and
+    /// selecting a message moves neither the frame nor the image.
+    #[tokio::test]
+    async fn hd_image_overlay_keeps_card_frames_and_selection_moves_nothing() -> Result<()> {
+        let mut app = test_app().await?;
+        app.image_picker = Some(kitty_test_picker());
+        app.settings.image_preview_mode = ImagePreviewMode::Hd;
+        let chat = app.state.selected_chat().cloned().expect("selected chat");
+        let dir = tempfile::tempdir()?;
+        let photo = |id: &str| {
+            let path = dir.path().join(format!("{id}.png"));
+            image::RgbImage::from_pixel(64, 48, image::Rgb([40, 120, 200]))
+                .save(&path)
+                .expect("write test photo");
+            status_test_photo(id, &path)
+        };
+        app.state.messages = vec![
+            status_test_message(&chat, "solo", "Maria", photo("solo")),
+            status_test_message(&chat, "a1", "Andrei", photo("a1")),
+            status_test_message(&chat, "a2", "Andrei", photo("a2")),
+        ];
+        app.state.message_scroll = 0;
+        let mut terminal = Terminal::new(TestBackend::new(160, 50))?;
+
+        let mut hit_columns = Vec::new();
+        for selected in [None, Some("solo"), Some("a2")] {
+            app.state.selected_message_id = selected.map(Arc::from);
+            // Phase 1: the draw only queues work; nothing is built inside it.
+            terminal.draw(|frame| app.draw(frame))?;
+            for _ in 0..200 {
+                app.drain_media_preview_fetches();
+                if app.pending_media_previews.is_empty() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            // Phase 2: previews decoded, so the cards have their final size
+            // and the terminal images are requested at it, then built.
+            terminal.draw(|frame| app.draw(frame))?;
+            app.pump_image_protocol_builds();
+            drain_image_protocol_builds(&mut app).await;
+            terminal.draw(|frame| app.draw(frame))?;
+
+            let hits = app.state.media_hits.clone();
+            assert_eq!(hits.len(), 3, "selected {selected:?}");
+            assert_eq!(
+                hits.iter().map(|hit| hit.cover).collect::<Vec<_>>(),
+                vec![false, true, true]
+            );
+            let content_area = inner_area(app.state.pane_areas.messages);
+            let buffer = terminal.backend().buffer();
+            for hit in &hits {
+                for line in hit.start_line..=hit.end_line {
+                    let y = content_area.y
+                        + (line - app.state.message_scroll + app.state.message_top_padding) as u16;
+                    for x in [
+                        content_area.x + hit.start_col,
+                        content_area.x + hit.end_col - 1,
+                    ] {
+                        let symbol = buffer.cell((x, y)).map(|cell| cell.symbol().to_owned());
+                        assert!(
+                            matches!(symbol.as_deref(), Some("│" | "┃")),
+                            "selected {selected:?}: border missing at ({x},{y}): {symbol:?}"
+                        );
+                    }
+                }
+            }
+            hit_columns.push(
+                hits.iter()
+                    .map(|hit| (hit.start_line, hit.start_col, hit.end_col))
+                    .collect::<Vec<_>>(),
+            );
+        }
+        assert_eq!(hit_columns[0], hit_columns[1]);
+        assert_eq!(hit_columns[0], hit_columns[2]);
+
+        // The overlay really ran: every photo has a built terminal image,
+        // the album tiles as cropped-to-fill ones.
+        let built = |mode: TerminalImageResizeMode| {
+            app.image_protocol_cache
+                .iter()
+                .filter(|(key, result)| key.resize_mode == mode && result.is_ok())
+                .count()
+        };
+        assert!(built(TerminalImageResizeMode::Scale) >= 1);
+        assert_eq!(built(TerminalImageResizeMode::Cover), 2);
+        Ok(())
+    }
+
     /// Terminal-image builds are bounded, the viewer's image jumps the
     /// queue, and requests the latest draw dropped are never built.
     #[tokio::test]
@@ -32656,7 +32765,7 @@ mod tests {
         app.draw_frame_counter = 1;
         for path in &photos[..6] {
             assert!(
-                app.cached_scaled_terminal_image_protocol(path, inline)
+                app.cached_inline_terminal_image_protocol(path, inline, false)
                     .is_none()
             );
         }
@@ -32697,11 +32806,11 @@ mod tests {
         );
         // Asking again while queued or building does not queue a duplicate.
         assert!(
-            app.cached_scaled_terminal_image_protocol(&photos[0], inline)
+            app.cached_inline_terminal_image_protocol(&photos[0], inline, false)
                 .is_none()
         );
         assert!(
-            app.cached_scaled_terminal_image_protocol(&photos[5], inline)
+            app.cached_inline_terminal_image_protocol(&photos[5], inline, false)
                 .is_none()
         );
         assert_eq!(app.queued_image_protocols.len(), 3);
@@ -32714,7 +32823,7 @@ mod tests {
         assert!(app.queued_image_protocols.is_empty());
         for path in &photos[..6] {
             assert!(matches!(
-                app.cached_scaled_terminal_image_protocol(path, inline),
+                app.cached_inline_terminal_image_protocol(path, inline, false),
                 Some(Ok(_))
             ));
         }
@@ -32731,13 +32840,13 @@ mod tests {
         app.draw_frame_counter = 2;
         for path in &photos[..5] {
             assert!(
-                app.cached_scaled_terminal_image_protocol(path, resized)
+                app.cached_inline_terminal_image_protocol(path, resized, false)
                     .is_none()
             );
         }
         app.draw_frame_counter = 3;
         assert!(
-            app.cached_scaled_terminal_image_protocol(&photos[2], resized)
+            app.cached_inline_terminal_image_protocol(&photos[2], resized, false)
                 .is_none()
         );
         app.pump_image_protocol_builds();
@@ -32747,7 +32856,7 @@ mod tests {
         assert_eq!(app.pending_image_protocols.len(), 1);
         drain_image_protocol_builds(&mut app).await;
         assert!(matches!(
-            app.cached_scaled_terminal_image_protocol(&photos[2], resized),
+            app.cached_inline_terminal_image_protocol(&photos[2], resized, false),
             Some(Ok(_))
         ));
         assert_eq!(app.image_protocol_cache.len(), 8);

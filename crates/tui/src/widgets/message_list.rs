@@ -33,6 +33,21 @@ const LINK_PREVIEW_THUMBNAIL_ROWS: u16 = 4;
 /// so the line-count pass can mirror the rendered layout without decoding.
 const INLINE_IMAGE_COLUMN_WIDTH: u16 = 24;
 const INLINE_IMAGE_COLUMN_GAP: u16 = 2;
+/// Columns every bubble message reserves beside itself for the selection bar.
+/// Reserved whether or not the message is selected, so selecting a message
+/// never moves it and media hit columns stay valid.
+const SELECTION_GUTTER_WIDTH: u16 = 2;
+/// Photos sent in a row by one person are laid out side by side as uniform
+/// tiles, each cropped to fill its frame the way the phone apps show albums.
+/// The size is in terminal cells (a cell is about twice as tall as wide, so
+/// 20 by 10 is a square) and fixed, so the line-count pass mirrors the layout
+/// without decoding any image.
+const ALBUM_TILE_WIDTH: u16 = 20;
+const ALBUM_TILE_ROWS: u16 = 10;
+/// A tile with its frame: one border cell on each side of the image.
+const ALBUM_TILE_OUTER_WIDTH: u16 = ALBUM_TILE_WIDTH + 2;
+const ALBUM_TILE_GAP: u16 = 1;
+const ALBUM_MAX_COLUMNS: usize = 3;
 pub const MESSAGE_AVATAR_WIDTH: u16 = 2;
 pub const MESSAGE_AVATAR_ROWS: u16 = 1;
 const BUBBLE_MAX_PERCENT: u16 = 72;
@@ -166,6 +181,9 @@ pub struct MediaHit {
     /// file is handed to the system app (PDF viewer, player, …) the way the
     /// native apps open attachments. Such hits carry no inline image.
     pub open: Option<PathBuf>,
+    /// The preview is an album tile: the image is cropped to fill the whole
+    /// preview area instead of being scaled to fit inside it.
+    pub cover: bool,
 }
 
 /// True when this media is too large for automatic caching and its bytes are
@@ -253,6 +271,9 @@ pub struct MediaPreviewKey {
     pub path: PathBuf,
     pub width: u16,
     pub rows: u16,
+    /// Crop the image to fill `width` by `rows` (album tiles) instead of
+    /// scaling it to fit inside.
+    pub cover: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -345,6 +366,26 @@ struct MessageLayoutEntry {
     start_line: usize,
     line_count: usize,
     grouped: bool,
+    /// Set when this entry is one row of a photo album: it then lays out
+    /// `span` consecutive messages starting at `message_index`.
+    album: Option<AlbumRow>,
+}
+
+impl MessageLayoutEntry {
+    /// How many consecutive messages this entry lays out.
+    fn span(&self) -> usize {
+        self.album.map_or(1, |album| album.span)
+    }
+}
+
+/// One row of an album: photos sent in a row by one person, drawn side by
+/// side. Only the first row carries the sender header and only the last one
+/// the status row and the blank line that separates messages.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct AlbumRow {
+    span: usize,
+    first: bool,
+    last: bool,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -608,135 +649,48 @@ pub fn build_message_lines_with_presentation(
     theme: Theme,
     presentation: ConversationPresentation,
 ) -> MessageListRender {
-    let thread_summaries = thread_summaries(messages);
-    let visible_messages = timeline_messages(messages);
-    let total_lines = message_line_count_for_visible_messages(
-        &visible_messages,
+    // One layout implementation: build a throwaway layout cache and render
+    // from it, so this path can never disagree with the cached one.
+    let mut cache = uncached_layout(messages, content_width, link_metadata, presentation);
+    build_message_lines_from_layout_cache(
+        messages,
+        content_width,
+        scroll,
+        viewport_rows,
+        selected_message_id,
+        unread_message_ids,
+        thread_unread,
+        media_cache,
+        link_metadata,
+        &mut cache,
+        theme,
+        presentation,
+    )
+}
+
+/// A layout cache built for a single use, for callers that keep none.
+fn uncached_layout(
+    messages: &[Message],
+    content_width: u16,
+    link_metadata: &LinkMetadataCache,
+    presentation: ConversationPresentation,
+) -> MessageLayoutCache {
+    let mut cache = MessageLayoutCache::default();
+    let key = MessageLayoutKey {
+        content_width,
+        presentation,
+        link_metadata_revision: 0,
+        messages_hash: 0,
+    };
+    rebuild_message_layout_cache(
+        &mut cache,
+        key,
+        messages,
         content_width,
         link_metadata,
-        &thread_summaries,
         presentation,
     );
-    let render_start = scroll.saturating_sub(1);
-    let render_end = scroll
-        .saturating_add(viewport_rows.max(1))
-        .saturating_add(1)
-        .min(total_lines);
-    let mut all_lines = Vec::new();
-    let mut media_hits = Vec::new();
-    let mut message_hits = Vec::new();
-    let mut link_preview_requests = Vec::new();
-    let mut media_preview_requests = Vec::new();
-    let reply_previews = messages
-        .iter()
-        .map(|message| (message.id.clone(), reply_preview(message)))
-        .collect::<HashMap<_, _>>();
-    let mut context = MessageRenderContext {
-        media_cache,
-        content_width,
-        media_hits: &mut media_hits,
-        poll_ui: &PollUi::default(),
-        poll_hits: &mut Vec::new(),
-        theme,
-        previous_sender: None,
-        reply_previews: &reply_previews,
-        thread_summaries: &thread_summaries,
-        thread_unread,
-        link_metadata,
-        link_preview_requests: &mut link_preview_requests,
-        media_preview_requests: &mut media_preview_requests,
-        presentation,
-    };
-
-    let mut line_cursor: usize = 0;
-    for message in visible_messages {
-        let has_previous_message = context.previous_sender.is_some();
-        let grouped = context
-            .previous_sender
-            .as_ref()
-            .is_some_and(|previous| previous == &message.sender.platform_id);
-        let line_count = message_lines_len(
-            message,
-            grouped,
-            has_previous_message,
-            content_width,
-            link_metadata,
-            context.thread_summaries.get(&message.id),
-            presentation,
-        );
-        let message_start = line_cursor;
-        let message_end_exclusive = message_start.saturating_add(line_count);
-        context.previous_sender = Some(message.sender.platform_id.clone());
-        line_cursor = message_end_exclusive;
-
-        if message_end_exclusive <= render_start || message_start >= render_end {
-            continue;
-        }
-
-        let selected = selected_message_id == Some(message.id.as_ref());
-        let unread = unread_message_ids.contains(&message.id);
-        let message_lines = message_lines(
-            message,
-            &mut context,
-            message_start,
-            selected,
-            grouped,
-            has_previous_message,
-            unread,
-        );
-        let line_hits = message_line_hits(
-            &message_lines,
-            message_start,
-            content_width,
-            grouped,
-            presentation,
-        );
-        let avatar_hit = message_avatar_hit(
-            &message_lines,
-            message_start,
-            content_width,
-            grouped,
-            presentation,
-        );
-        let avatar_path = avatar_hit
-            .as_ref()
-            .and_then(|_| message.sender.avatar.clone())
-            .filter(|path| path.exists());
-        let thread_summary_hit = message_thread_summary_hit(
-            &message_lines,
-            message_start,
-            content_width,
-            context.thread_summaries.contains_key(&message.id),
-        );
-        let end_line = message_start + message_lines.len().saturating_sub(1);
-        if end_line >= message_start {
-            message_hits.push(MessageHit {
-                start_line: message_start,
-                end_line,
-                message_id: message.id.clone(),
-                line_hits,
-                avatar_hit,
-                avatar_path,
-                thread_summary_hit,
-            });
-        }
-        for (offset, line) in message_lines.into_iter().enumerate() {
-            let line_index = message_start + offset;
-            if line_index >= scroll && line_index < render_end {
-                all_lines.push(line);
-            }
-        }
-    }
-
-    MessageListRender {
-        lines: all_lines,
-        media_hits,
-        message_hits,
-        poll_hits: Vec::new(),
-        total_lines,
-        link_preview_requests,
-        media_preview_requests,
-    }
+    cache
 }
 
 fn rebuild_message_layout_cache(
@@ -757,13 +711,55 @@ fn rebuild_message_layout_cache(
     cache.thread_summaries = thread_summaries(messages);
 
     let mut previous_sender: Option<&Arc<str>> = None;
-    for (message_index, message) in messages.iter().enumerate() {
+    let mut message_index = 0;
+    while message_index < messages.len() {
+        let message = &messages[message_index];
         if is_slack_thread_reply(message) {
+            message_index += 1;
             continue;
         }
         let has_previous_message = previous_sender.is_some();
         let grouped =
             previous_sender.is_some_and(|previous| previous == &message.sender.platform_id);
+        previous_sender = Some(&message.sender.platform_id);
+
+        let run = album_run_len(
+            &messages[message_index..],
+            &cache.thread_summaries,
+            presentation,
+        );
+        let columns = album_columns_per_row(run, content_width);
+        if columns >= 2 {
+            let mut offset = 0;
+            while offset < run {
+                let span = columns.min(run - offset);
+                let album = AlbumRow {
+                    span,
+                    first: offset == 0,
+                    last: offset + span == run,
+                };
+                let row_grouped = grouped || !album.first;
+                let first_index = message_index + offset;
+                let line_count = album_row_line_count(
+                    &messages[first_index..first_index + span],
+                    album,
+                    row_grouped,
+                    content_width,
+                );
+                cache.entries.push(MessageLayoutEntry {
+                    message_index: first_index,
+                    start_line: cache.total_lines,
+                    line_count,
+                    grouped: row_grouped,
+                    album: Some(album),
+                });
+                cache.total_lines = cache.total_lines.saturating_add(line_count);
+                offset += span;
+            }
+            message_index += run;
+            continue;
+        }
+
         let line_count = message_lines_len(
             message,
             grouped,
@@ -778,9 +774,10 @@ fn rebuild_message_layout_cache(
             start_line: cache.total_lines,
             line_count,
             grouped,
+            album: None,
         });
         cache.total_lines = cache.total_lines.saturating_add(line_count);
-        previous_sender = Some(&message.sender.platform_id);
+        message_index += 1;
     }
 }
 
@@ -844,6 +841,35 @@ fn build_message_lines_from_layout_cache(
         };
         context.previous_sender = Some(message.sender.platform_id.clone());
         if message_end_exclusive <= render_start {
+            continue;
+        }
+
+        if let Some(album) = entry.album {
+            let Some(members) = messages.get(entry.message_index..entry.message_index + album.span)
+            else {
+                continue;
+            };
+            let row = album_row_lines(
+                members,
+                album,
+                entry.grouped,
+                &mut context,
+                message_start,
+                selected_message_id,
+                unread_message_ids,
+            );
+            debug_assert_eq!(
+                row.lines.len(),
+                entry.line_count,
+                "album row rendered a different height than the layout reserved"
+            );
+            message_hits.extend(row.message_hits);
+            for (offset, line) in row.lines.into_iter().enumerate() {
+                let line_index = message_start + offset;
+                if line_index >= scroll && line_index < render_end {
+                    all_lines.push(line);
+                }
+            }
             continue;
         }
 
@@ -1122,9 +1148,10 @@ pub fn cached_message_start_line(
     );
     cache.entries.iter().find_map(|entry| {
         messages
-            .get(entry.message_index)
-            .filter(|message| message.id.as_ref() == message_id)
-            .map(|_| entry.start_line)
+            .get(entry.message_index..entry.message_index + entry.span())?
+            .iter()
+            .any(|message| message.id.as_ref() == message_id)
+            .then_some(entry.start_line)
     })
 }
 
@@ -1190,13 +1217,14 @@ fn message_avatar_hit(
             .saturating_add(SLACK_TIMESTAMP_WIDTH as u16)
             .saturating_add(SLACK_GUTTER_GAP as u16)
     } else {
-        let selected_prefix = header
-            .spans
-            .first()
-            .filter(|span| span.content.as_ref() == "▏ ")
-            .map(|span| UnicodeWidthStr::width(span.content.as_ref()) as u16)
-            .unwrap_or_default();
-        start_col.saturating_add(selected_prefix)
+        // Incoming bubbles start after the selection gutter; own bubbles
+        // are right-aligned with the gutter trailing them.
+        let gutter = if header.alignment == Some(Alignment::Right) {
+            0
+        } else {
+            SELECTION_GUTTER_WIDTH
+        };
+        start_col.saturating_add(gutter)
     };
     Some(MessageLineHit {
         line: start_line.saturating_add(header_offset),
@@ -1313,43 +1341,7 @@ pub fn message_line_count_with_presentation(
     link_metadata: &LinkMetadataCache,
     presentation: ConversationPresentation,
 ) -> usize {
-    let thread_summaries = thread_summaries(messages);
-    let visible_messages = timeline_messages(messages);
-    message_line_count_for_visible_messages(
-        &visible_messages,
-        content_width,
-        link_metadata,
-        &thread_summaries,
-        presentation,
-    )
-}
-
-fn message_line_count_for_visible_messages(
-    messages: &[&Message],
-    content_width: u16,
-    link_metadata: &LinkMetadataCache,
-    thread_summaries: &HashMap<MessageId, ThreadSummary>,
-    presentation: ConversationPresentation,
-) -> usize {
-    let mut previous_sender: Option<&Arc<str>> = None;
-    messages
-        .iter()
-        .map(|message| {
-            let has_previous_message = previous_sender.is_some();
-            let grouped =
-                previous_sender.is_some_and(|previous| previous == &message.sender.platform_id);
-            previous_sender = Some(&message.sender.platform_id);
-            message_lines_len(
-                message,
-                grouped,
-                has_previous_message,
-                content_width,
-                link_metadata,
-                thread_summaries.get(&message.id),
-                presentation,
-            )
-        })
-        .sum()
+    uncached_layout(messages, content_width, link_metadata, presentation).total_lines
 }
 
 pub fn cached_image_preview_rows(
@@ -1362,6 +1354,7 @@ pub fn cached_image_preview_rows(
         path: path.to_path_buf(),
         width,
         rows,
+        cover: false,
     };
     media_cache
         .previews
@@ -1373,7 +1366,11 @@ pub fn cached_image_preview_rows(
 pub fn decode_image_preview_rows_for_key(
     key: &MediaPreviewKey,
 ) -> Result<Vec<Vec<Span<'static>>>, String> {
-    decode_image_preview_rows(&key.path, key.width, key.rows)
+    if key.cover {
+        decode_cover_image_preview_rows(&key.path, key.width, key.rows)
+    } else {
+        decode_image_preview_rows(&key.path, key.width, key.rows)
+    }
 }
 
 pub fn image_preview_rows_from_rgba(
@@ -1556,34 +1553,14 @@ fn message_lines(
 
     let accent_style = bubble_accent(context.theme, message.is_from_me, unread);
     let mut lines = Vec::new();
+    // Lay the message out beside the selection gutter; media hits recorded
+    // below are shifted past it once the lines are built.
+    let pane_width = context.content_width;
+    context.content_width = bubble_content_width(pane_width);
+    let media_hit_start = context.media_hits.len();
 
     if !grouped {
-        let mut header_spans = Vec::new();
-        header_spans.extend(message_avatar_spans(&message.sender, context));
-        header_spans.extend([
-            Span::raw(" "),
-            Span::styled(
-                message.sender.display_name.to_string(),
-                sender_style(context.theme, message.is_from_me),
-            ),
-            Span::raw(if message.is_from_me { " (me)" } else { "" }),
-        ]);
-        // Own messages carry the marker on their per-bubble status line, so
-        // only incoming headers show it (avoids a duplicate marker).
-        let timestamp = if message.edited_at.is_some() && !message.is_from_me {
-            format!(
-                "{EDITED_MARKER} · {}",
-                format_message_time(message.timestamp)
-            )
-        } else {
-            format_message_time(message.timestamp)
-        };
-        push_right_aligned_spans(
-            &mut header_spans,
-            context.content_width,
-            &[Span::styled(timestamp, context.theme.muted())],
-        );
-        lines.push(Line::from(header_spans));
+        lines.push(bubble_header_line(message, context));
     }
 
     if let Some(reply_to) = &message.reply_to {
@@ -1623,32 +1600,8 @@ fn message_lines(
         ));
     }
 
-    let receipts = receipt_summary(message);
-    if message.is_from_me {
-        let time = if message.edited_at.is_some() {
-            format!(
-                "{} · {EDITED_MARKER}",
-                format_message_time(message.timestamp)
-            )
-        } else {
-            format_message_time(message.timestamp)
-        };
-        let status = if receipts.is_empty() {
-            time
-        } else {
-            format!("{time} · {receipts}")
-        };
+    if let Some(status) = message_status_text(message, grouped) {
         lines.push(status_line(&status, context.theme.muted()));
-    } else if grouped && message.edited_at.is_some() {
-        // Grouped incoming bubbles have no header, so the marker moves here.
-        let status = if receipts.is_empty() {
-            EDITED_MARKER.to_owned()
-        } else {
-            format!("{EDITED_MARKER} · {receipts}")
-        };
-        lines.push(status_line(&status, context.theme.muted()));
-    } else if !receipts.is_empty() {
-        lines.push(status_line(&receipts, context.theme.muted()));
     }
 
     if !message.reactions.is_empty() {
@@ -1665,24 +1618,14 @@ fn message_lines(
         ));
     }
 
-    for line in &mut lines {
-        line.alignment = Some(if message.is_from_me {
-            Alignment::Right
-        } else {
-            Alignment::Left
-        });
-        if selected && !line.spans.is_empty() {
-            let marker = Span::styled(" ▕", Style::default().fg(context.theme.accent));
-            if message.is_from_me {
-                line.spans.push(marker);
-            } else {
-                line.spans.insert(
-                    0,
-                    Span::styled("▏ ", Style::default().fg(context.theme.accent)),
-                );
-            }
-        }
+    context.content_width = pane_width;
+    if !message.is_from_me {
+        shift_media_hits(
+            &mut context.media_hits[media_hit_start..],
+            SELECTION_GUTTER_WIDTH,
+        );
     }
+    apply_selection_gutter(&mut lines, message.is_from_me, selected, context.theme);
 
     if !lines.is_empty() {
         lines.push(Line::from(""));
@@ -1694,6 +1637,486 @@ fn message_lines(
     }
 
     lines
+}
+
+/// Width left for a bubble message's own content once the selection gutter
+/// is reserved beside it.
+fn bubble_content_width(pane_width: u16) -> u16 {
+    pane_width.saturating_sub(SELECTION_GUTTER_WIDTH).max(1)
+}
+
+/// Aligns a bubble message's lines to its side of the pane and fills the
+/// selection gutter beside them: the accent bar when the message is selected,
+/// blanks otherwise, so selecting never shifts the message.
+fn apply_selection_gutter(
+    lines: &mut [Line<'static>],
+    is_from_me: bool,
+    selected: bool,
+    theme: Theme,
+) {
+    let bar = Style::default().fg(theme.accent);
+    for line in lines {
+        line.alignment = Some(if is_from_me {
+            Alignment::Right
+        } else {
+            Alignment::Left
+        });
+        if line.spans.is_empty() {
+            continue;
+        }
+        match (is_from_me, selected) {
+            (true, true) => line.spans.push(Span::styled(" ▕", bar)),
+            (true, false) => line.spans.push(Span::raw("  ")),
+            (false, true) => line.spans.insert(0, Span::styled("▏ ", bar)),
+            (false, false) => line.spans.insert(0, Span::raw("  ")),
+        }
+    }
+}
+
+fn shift_media_hits(hits: &mut [MediaHit], offset: u16) {
+    for hit in hits {
+        hit.start_col = hit.start_col.saturating_add(offset);
+        hit.end_col = hit.end_col.saturating_add(offset);
+        hit.preview_start_col = hit.preview_start_col.saturating_add(offset);
+        hit.preview_end_col = hit.preview_end_col.saturating_add(offset);
+    }
+}
+
+/// The sender row above a bubble message: avatar, name and, right-aligned to
+/// `context.content_width`, the time.
+fn bubble_header_line(message: &Message, context: &mut MessageRenderContext<'_>) -> Line<'static> {
+    let mut header_spans = Vec::new();
+    header_spans.extend(message_avatar_spans(&message.sender, context));
+    header_spans.extend([
+        Span::raw(" "),
+        Span::styled(
+            message.sender.display_name.to_string(),
+            sender_style(context.theme, message.is_from_me),
+        ),
+        Span::raw(if message.is_from_me { " (me)" } else { "" }),
+    ]);
+    // Own messages carry the marker on their per-bubble status line, so
+    // only incoming headers show it (avoids a duplicate marker).
+    let timestamp = if message.edited_at.is_some() && !message.is_from_me {
+        format!(
+            "{EDITED_MARKER} · {}",
+            format_message_time(message.timestamp)
+        )
+    } else {
+        format_message_time(message.timestamp)
+    };
+    push_right_aligned_spans(
+        &mut header_spans,
+        context.content_width,
+        &[Span::styled(timestamp, context.theme.muted())],
+    );
+    Line::from(header_spans)
+}
+
+/// The status row under a bubble message, if it has one: time, edited marker
+/// and receipts for own messages; the edited marker (when the header that
+/// would carry it is hidden) and receipts for incoming ones.
+fn message_status_text(message: &Message, grouped: bool) -> Option<String> {
+    let receipts = receipt_summary(message);
+    if message.is_from_me {
+        let time = if message.edited_at.is_some() {
+            format!(
+                "{} · {EDITED_MARKER}",
+                format_message_time(message.timestamp)
+            )
+        } else {
+            format_message_time(message.timestamp)
+        };
+        Some(if receipts.is_empty() {
+            time
+        } else {
+            format!("{time} · {receipts}")
+        })
+    } else if grouped && message.edited_at.is_some() {
+        // Grouped incoming bubbles have no header, so the marker moves here.
+        Some(if receipts.is_empty() {
+            EDITED_MARKER.to_owned()
+        } else {
+            format!("{EDITED_MARKER} · {receipts}")
+        })
+    } else if !receipts.is_empty() {
+        Some(receipts)
+    } else {
+        None
+    }
+}
+
+/// True when `message` can be a tile of a photo album: a plain photo that is
+/// not a reply and carries no thread.
+fn album_eligible(message: &Message, thread_summaries: &HashMap<MessageId, ThreadSummary>) -> bool {
+    matches!(message.content, Content::Image(_))
+        && message.reply_to.is_none()
+        && !is_slack_thread_reply(message)
+        && !thread_summaries.contains_key(&message.id)
+}
+
+/// How many messages at the front of `messages` belong together as one album:
+/// consecutive photos from the same sender. At least 1 for a non-empty slice;
+/// 2 or more means an album. Pure function of the messages, so the layout
+/// pass needs no image file.
+fn album_run_len(
+    messages: &[Message],
+    thread_summaries: &HashMap<MessageId, ThreadSummary>,
+    presentation: ConversationPresentation,
+) -> usize {
+    let Some(first) = messages.first() else {
+        return 0;
+    };
+    // The Status feed shows each photo large and Slack-style chats have their
+    // own attachment grid; only regular bubble chats group photos.
+    if presentation != ConversationPresentation::Bubbles || !album_eligible(first, thread_summaries)
+    {
+        return 1;
+    }
+    messages
+        .iter()
+        .take_while(|message| {
+            album_eligible(message, thread_summaries)
+                && message.sender.platform_id == first.sender.platform_id
+                && message.is_from_me == first.is_from_me
+        })
+        .count()
+}
+
+/// Tiles per row for an album of `count` photos in a pane `content_width`
+/// wide. Less than 2 means the pane is too narrow (or there is nothing to
+/// group) and the photos keep their individual cards.
+fn album_columns_per_row(count: usize, content_width: u16) -> usize {
+    if count < 2 {
+        return 1;
+    }
+    let available = bubble_content_width(content_width) as usize;
+    let gap = ALBUM_TILE_GAP as usize;
+    let fitting =
+        ((available + gap) / (ALBUM_TILE_OUTER_WIDTH as usize + gap)).min(ALBUM_MAX_COLUMNS);
+    if fitting < 2 {
+        return 1;
+    }
+    // Balance the rows: four photos read better as 2 + 2 than as 3 + 1.
+    let rows = count.div_ceil(fitting);
+    count.div_ceil(rows)
+}
+
+/// Width in cells of an album row of `tiles` framed tiles and the gaps
+/// between them.
+fn album_row_width(tiles: usize) -> u16 {
+    let tiles = tiles.max(1) as u16;
+    tiles * ALBUM_TILE_OUTER_WIDTH + (tiles - 1) * ALBUM_TILE_GAP
+}
+
+/// Captions sit under their album row and wrap to the row's width, but never
+/// narrower than two tiles so a lone last tile still gets readable lines.
+fn album_caption_width(tiles: usize, content_width: u16) -> u16 {
+    album_row_width(tiles)
+        .max(album_row_width(2))
+        .min(bubble_content_width(content_width))
+}
+
+fn album_caption(message: &Message) -> Option<&str> {
+    match &message.content {
+        Content::Image(media) => visible_media_caption(media),
+        _ => None,
+    }
+}
+
+/// Mirror of [`album_row_lines`]: how many lines the row occupies.
+fn album_row_line_count(
+    members: &[Message],
+    album: AlbumRow,
+    grouped: bool,
+    content_width: u16,
+) -> usize {
+    let caption_width = album_caption_width(members.len(), content_width) as usize;
+    let caption_lines: usize = members
+        .iter()
+        .filter_map(album_caption)
+        .map(|caption| wrap_markdown_text(caption, caption_width).len())
+        .sum();
+    let has_status = album.last
+        && members
+            .last()
+            .is_some_and(|message| message_status_text(message, true).is_some());
+
+    usize::from(!grouped)
+        + ALBUM_TILE_ROWS as usize
+        + 2
+        + usize::from(members.iter().any(|message| !message.reactions.is_empty()))
+        + caption_lines
+        + usize::from(has_status)
+        + usize::from(album.last)
+}
+
+struct AlbumRowRender {
+    lines: Vec<Line<'static>>,
+    message_hits: Vec<MessageHit>,
+}
+
+/// Renders one album row: `members` photos side by side as framed tiles, each
+/// cropped to fill its tile, with reactions under their tile and captions
+/// below the row. Every tile stays its own message for selection, clicks and
+/// actions; the selected one gets a heavy accent frame.
+fn album_row_lines(
+    members: &[Message],
+    album: AlbumRow,
+    grouped: bool,
+    context: &mut MessageRenderContext<'_>,
+    start_line: usize,
+    selected_message_id: Option<&str>,
+    unread_message_ids: &HashSet<Arc<str>>,
+) -> AlbumRowRender {
+    let Some(lead) = members.first() else {
+        return AlbumRowRender {
+            lines: Vec::new(),
+            message_hits: Vec::new(),
+        };
+    };
+    let theme = context.theme;
+    let pane_width = context.content_width;
+    let inner_width = bubble_content_width(pane_width);
+    let is_from_me = lead.is_from_me;
+    let row_width = album_row_width(members.len());
+    // Own messages are right-aligned with the gutter trailing them; incoming
+    // ones start right after it.
+    let side_left = |width: u16| {
+        if is_from_me {
+            inner_width.saturating_sub(width)
+        } else {
+            SELECTION_GUTTER_WIDTH
+        }
+    };
+    let row_left = side_left(row_width);
+    let tile_left = |index: usize| {
+        row_left.saturating_add(index as u16 * (ALBUM_TILE_OUTER_WIDTH + ALBUM_TILE_GAP))
+    };
+    let selected_index = members
+        .iter()
+        .position(|message| selected_message_id == Some(message.id.as_ref()));
+
+    let mut lines: Vec<Line<'static>> = Vec::new();
+    // Clickable (line offset, start column, end column) areas per member.
+    let mut member_areas: Vec<Vec<(usize, u16, u16)>> = vec![Vec::new(); members.len()];
+
+    if !grouped {
+        context.content_width = inner_width;
+        lines.push(bubble_header_line(lead, context));
+        context.content_width = pane_width;
+    }
+
+    // Tiles: a frame row, the image rows and a closing frame row.
+    let tiles_top = lines.len();
+    let mut tiles = Vec::with_capacity(members.len());
+    for (index, message) in members.iter().enumerate() {
+        let unread = unread_message_ids.contains(&message.id);
+        let accent = bubble_accent(theme, is_from_me, unread);
+        let selected = selected_index == Some(index);
+        let frame = if selected {
+            Style::default()
+                .fg(theme.accent)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            accent
+        };
+        let left = tile_left(index);
+        let rows = match &message.content {
+            Content::Image(media) => {
+                let (rows, source, error, _ready) =
+                    album_tile_preview_rows(media, context, accent.fg.unwrap_or(Color::DarkGray));
+                if let Some((path, preview_path, retrieve)) =
+                    media_hit_paths(media, &source, &error)
+                {
+                    context.media_hits.push(MediaHit {
+                        start_line: start_line + tiles_top + 1,
+                        end_line: start_line + tiles_top + ALBUM_TILE_ROWS as usize,
+                        start_col: left,
+                        end_col: left.saturating_add(ALBUM_TILE_OUTER_WIDTH),
+                        preview_start_col: left.saturating_add(1),
+                        preview_end_col: left.saturating_add(1 + ALBUM_TILE_WIDTH),
+                        path,
+                        preview_path,
+                        title: media.file_name.to_string(),
+                        caption: visible_media_caption(media).map(str::to_owned),
+                        retrieve,
+                        play: None,
+                        preview_skip_rows: 0,
+                        play_badge: false,
+                        open: None,
+                        cover: true,
+                    });
+                }
+                rows
+            }
+            _ => Vec::new(),
+        };
+        for offset in 0..ALBUM_TILE_ROWS as usize + 2 {
+            member_areas[index].push((
+                tiles_top + offset,
+                left,
+                left.saturating_add(ALBUM_TILE_OUTER_WIDTH),
+            ));
+        }
+        tiles.push((rows, frame, selected));
+    }
+
+    let gap = || Span::raw(" ".repeat(ALBUM_TILE_GAP as usize));
+    let frame_row = |corners: [char; 2], heavy_corners: [char; 2]| {
+        let mut spans = Vec::with_capacity(tiles.len() * 2);
+        for (index, (_, frame, selected)) in tiles.iter().enumerate() {
+            if index > 0 {
+                spans.push(gap());
+            }
+            let ([left, right], fill) = if *selected {
+                (heavy_corners, '━')
+            } else {
+                (corners, '─')
+            };
+            let fill: String = std::iter::repeat_n(fill, ALBUM_TILE_WIDTH as usize).collect();
+            spans.push(Span::styled(format!("{left}{fill}{right}"), *frame));
+        }
+        Line::from(spans)
+    };
+    lines.push(frame_row(['╭', '╮'], ['┏', '┓']));
+    for row in 0..ALBUM_TILE_ROWS as usize {
+        let mut spans = Vec::new();
+        for (index, (rows, frame, selected)) in tiles.iter().enumerate() {
+            if index > 0 {
+                spans.push(gap());
+            }
+            let side = if *selected { "┃" } else { "│" };
+            let mut cells = fit_spans(
+                rows.get(row)
+                    .cloned()
+                    .unwrap_or_else(|| empty_preview_row(ALBUM_TILE_WIDTH)),
+                ALBUM_TILE_WIDTH,
+            );
+            pad_spans_to_width(&mut cells, ALBUM_TILE_WIDTH);
+            spans.push(Span::styled(side, *frame));
+            spans.extend(cells);
+            spans.push(Span::styled(side, *frame));
+        }
+        lines.push(Line::from(spans));
+    }
+    lines.push(frame_row(['╰', '╯'], ['┗', '┛']));
+
+    // Reactions sit under the photo they belong to.
+    if members.iter().any(|message| !message.reactions.is_empty()) {
+        let mut spans = Vec::new();
+        for (index, message) in members.iter().enumerate() {
+            if index > 0 {
+                spans.push(gap());
+            }
+            let mut pills = fit_spans(reaction_pill_spans(message), ALBUM_TILE_OUTER_WIDTH);
+            pad_spans_to_width(&mut pills, ALBUM_TILE_OUTER_WIDTH);
+            spans.extend(pills);
+            let left = tile_left(index);
+            member_areas[index].push((
+                lines.len(),
+                left,
+                left.saturating_add(ALBUM_TILE_OUTER_WIDTH),
+            ));
+        }
+        lines.push(Line::from(spans));
+    }
+
+    // Captions go below the row, padded to one width so the block keeps a
+    // straight left edge on either side of the pane.
+    let caption_width = album_caption_width(members.len(), pane_width);
+    let caption_left = side_left(caption_width);
+    for (index, message) in members.iter().enumerate() {
+        let Some(caption) = album_caption(message) else {
+            continue;
+        };
+        for mut row in wrap_markdown_text(caption, caption_width as usize) {
+            pad_spans_to_width(&mut row, caption_width);
+            member_areas[index].push((
+                lines.len(),
+                caption_left,
+                caption_left.saturating_add(caption_width),
+            ));
+            lines.push(Line::from(row));
+        }
+    }
+
+    if album.last
+        && let Some(status) = members
+            .last()
+            .and_then(|message| message_status_text(message, true))
+    {
+        lines.push(status_line(&status, theme.muted()));
+    }
+
+    apply_selection_gutter(&mut lines, is_from_me, selected_index.is_some(), theme);
+
+    // The sender row selects the first photo, like any message header.
+    let header_hits = if grouped {
+        Vec::new()
+    } else {
+        message_line_hits(
+            &lines[..1],
+            start_line,
+            pane_width,
+            false,
+            ConversationPresentation::Bubbles,
+        )
+    };
+    let avatar_hit = message_avatar_hit(
+        &lines[..usize::from(!grouped)],
+        start_line,
+        pane_width,
+        grouped,
+        ConversationPresentation::Bubbles,
+    );
+
+    if album.last {
+        let mut spacer = Line::from("");
+        spacer.style = bubble_accent(theme, is_from_me, false);
+        lines.push(spacer);
+    }
+
+    let end_line = start_line + lines.len().saturating_sub(1);
+    let message_hits = members
+        .iter()
+        .zip(member_areas)
+        .enumerate()
+        .map(|(index, (message, areas))| {
+            let mut line_hits: Vec<MessageLineHit> = areas
+                .into_iter()
+                .map(|(offset, start_col, end_col)| MessageLineHit {
+                    line: start_line + offset,
+                    start_col,
+                    end_col,
+                })
+                .collect();
+            let avatar_hit = if index == 0 {
+                line_hits.extend(header_hits.iter().cloned());
+                avatar_hit.clone()
+            } else {
+                None
+            };
+            let avatar_path = avatar_hit
+                .as_ref()
+                .and_then(|_| message.sender.avatar.clone())
+                .filter(|path| path.exists());
+            MessageHit {
+                start_line,
+                end_line,
+                message_id: message.id.clone(),
+                line_hits,
+                avatar_hit,
+                avatar_path,
+                thread_summary_hit: None,
+            }
+        })
+        .collect();
+
+    AlbumRowRender {
+        lines,
+        message_hits,
+    }
 }
 
 fn slack_message_lines(
@@ -1939,13 +2362,10 @@ fn slack_content_lines(
         Some(&message.id),
     );
     context.content_width = original_width;
-    for hit in &mut context.media_hits[media_hit_start..] {
-        let offset = SLACK_BODY_INDENT_WIDTH as u16;
-        hit.start_col = hit.start_col.saturating_add(offset);
-        hit.end_col = hit.end_col.saturating_add(offset);
-        hit.preview_start_col = hit.preview_start_col.saturating_add(offset);
-        hit.preview_end_col = hit.preview_end_col.saturating_add(offset);
-    }
+    shift_media_hits(
+        &mut context.media_hits[media_hit_start..],
+        SLACK_BODY_INDENT_WIDTH as u16,
+    );
     lines
 }
 
@@ -2730,6 +3150,7 @@ fn inline_image_grid_lines(
                     preview_skip_rows: 0,
                     play_badge: false,
                     open: None,
+                    cover: false,
                 });
             }
             column_rows.push(preview_rows);
@@ -2832,6 +3253,7 @@ fn flat_card_lines(
                 preview_skip_rows: 0,
                 play_badge: false,
                 open: None,
+                cover: false,
             });
         }
         lines.extend(
@@ -2961,6 +3383,7 @@ fn generic_card_lines(
                 preview_skip_rows: 0,
                 play_badge: false,
                 open: None,
+                cover: false,
             });
         }
         lines.extend(
@@ -3167,6 +3590,7 @@ fn link_preview_card_lines(
                 preview_skip_rows: 0,
                 play_badge: false,
                 open: None,
+                cover: false,
             });
         }
 
@@ -3242,6 +3666,7 @@ fn flat_link_preview_card_lines(
                 preview_skip_rows: 0,
                 play_badge: false,
                 open: None,
+                cover: false,
             });
         }
 
@@ -3436,6 +3861,7 @@ fn link_image_card_lines(
         preview_skip_rows: 0,
         play_badge: false,
         open: None,
+        cover: false,
     });
 
     lines.extend(
@@ -3546,6 +3972,7 @@ fn media_card_lines(
             preview_skip_rows: 0,
             play_badge: false,
             open: None,
+            cover: false,
         });
     }
 
@@ -3774,6 +4201,7 @@ fn document_card_lines(
             preview_skip_rows: 0,
             play_badge: false,
             open: local,
+            cover: false,
         });
     }
 
@@ -3879,6 +4307,7 @@ fn flat_media_card_lines(
             preview_skip_rows: 0,
             play_badge: false,
             open: None,
+            cover: false,
         });
     }
 
@@ -3983,6 +4412,7 @@ fn animated_frame_source(
             path: animation.frames[index].clone(),
             width,
             rows,
+            cover: false,
         };
         match context.media_cache.get(&key) {
             Some(Ok(_)) => {
@@ -4134,6 +4564,7 @@ fn video_card_lines(
         card_width,
         preview_rows,
         accent.fg.unwrap_or(Color::DarkGray),
+        false,
     );
     let has_image = ready && error.is_none() && source.is_some();
     let mut rows: Vec<Vec<Span<'static>>> = rows.into_iter().map(strip_preview_padding).collect();
@@ -4189,6 +4620,7 @@ fn video_card_lines(
             preview_skip_rows: 1,
             play_badge: has_image && !gif,
             open: None,
+            cover: false,
         });
     }
 
@@ -4258,11 +4690,32 @@ fn media_preview_rows(
         width,
         rows,
         accent,
+        false,
+    )
+}
+
+/// Preview rows for an album tile: the image cropped to fill exactly `width`
+/// by `rows` cells. Cache-only like [`media_preview_rows`].
+fn album_tile_preview_rows(
+    media: &chat_core::Media,
+    context: &mut MessageRenderContext<'_>,
+    accent: Color,
+) -> PreviewRowsResult {
+    preview_rows_for_source(
+        media_preview_source(media),
+        media_awaits_retrieve(media),
+        "no local image",
+        context,
+        ALBUM_TILE_WIDTH,
+        ALBUM_TILE_ROWS,
+        accent,
+        true,
     )
 }
 
 /// Cache-only preview lookup for an already resolved preview `source`. Queues
 /// a background decode and returns placeholder rows while it is missing.
+#[allow(clippy::too_many_arguments)]
 fn preview_rows_for_source(
     source: Option<PathBuf>,
     awaits_retrieve: bool,
@@ -4271,6 +4724,7 @@ fn preview_rows_for_source(
     width: u16,
     rows: u16,
     accent: Color,
+    cover: bool,
 ) -> PreviewRowsResult {
     let Some(source) = source else {
         let label = if awaits_retrieve {
@@ -4290,6 +4744,7 @@ fn preview_rows_for_source(
         path: source.clone(),
         width,
         rows,
+        cover,
     };
 
     match context.media_cache.get(&key) {
@@ -4383,6 +4838,38 @@ fn decode_image_preview_rows(
     Ok(preview_rows_from_resized_rgba(
         &resized, fit_width, fit_rows, width, rows,
     ))
+}
+
+/// Decodes `path` cropped (centered) to fill exactly `width` by `rows` cells,
+/// keeping its aspect ratio: the album tile counterpart of
+/// [`decode_image_preview_rows`], which scales the whole image to fit inside.
+fn decode_cover_image_preview_rows(
+    path: &Path,
+    width: u16,
+    rows: u16,
+) -> Result<Vec<Vec<Span<'static>>>, String> {
+    let reader = image::ImageReader::open(path)
+        .map_err(|error| format!("opening {}: {error}", path.display()))?
+        .with_guessed_format()
+        .map_err(|error| format!("detecting {}: {error}", path.display()))?;
+    let image = reader
+        .decode()
+        .map_err(|error| format!("decoding {}: {error}", path.display()))?;
+    let (width, rows) = (width.max(1), rows.max(1));
+    Ok(cover_preview_rows_from_image(&image, width, rows))
+}
+
+fn cover_preview_rows_from_image(
+    image: &image::DynamicImage,
+    width: u16,
+    rows: u16,
+) -> Vec<Vec<Span<'static>>> {
+    // A halfblock cell shows two stacked pixels, hence twice the rows.
+    let mut filled = image
+        .resize_to_fill(u32::from(width), u32::from(rows) * 2, FilterType::Triangle)
+        .to_rgba8();
+    apply_rounded_thumbnail_mask(&mut filled);
+    preview_rows_from_resized_rgba(&filled, width, rows, width, rows)
 }
 
 pub fn apply_rounded_thumbnail_mask(image: &mut image::RgbaImage) {
@@ -5291,13 +5778,6 @@ fn slack_builtin_emoji_alias(name: &str) -> Option<&'static str> {
     }
 }
 
-fn timeline_messages(messages: &[Message]) -> Vec<&Message> {
-    messages
-        .iter()
-        .filter(|message| !is_slack_thread_reply(message))
-        .collect()
-}
-
 fn is_slack_thread_reply(message: &Message) -> bool {
     message.platform_data.slack.as_ref().is_some_and(|slack| {
         slack
@@ -5455,6 +5935,7 @@ fn message_avatar_spans(
                 path: path.to_path_buf(),
                 width: MESSAGE_AVATAR_WIDTH,
                 rows: MESSAGE_AVATAR_ROWS,
+                cover: false,
             };
             match context.media_cache.get(&key) {
                 Some(Ok(rows)) => rows.iter().next().cloned(),
@@ -5741,6 +6222,8 @@ fn message_lines_len(
         );
     }
 
+    // Bubble content is laid out beside the selection gutter.
+    let content_width = bubble_content_width(content_width);
     usize::from(!grouped)
         + reply_quote_overhead_lines(message)
         + content_lines_len(&message.content, content_width, link_metadata, presentation)
@@ -6635,6 +7118,7 @@ mod tests {
         let rendered_lines = rendered_lines(&render.lines);
         let card_lines = rendered_lines
             .iter()
+            .map(|line| line.trim_start())
             .filter(|line| line.starts_with('╭') || line.starts_with('│') || line.starts_with('╰'))
             .collect::<Vec<_>>();
 
@@ -7007,6 +7491,7 @@ mod tests {
         let rendered_lines = rendered_lines(&render.lines);
         let card_lines = rendered_lines
             .iter()
+            .map(|line| line.trim_start())
             .filter(|line| line.starts_with('╭') || line.starts_with('│') || line.starts_with('╰'))
             .collect::<Vec<_>>();
 
@@ -7085,7 +7570,7 @@ mod tests {
         assert_eq!(
             rendered_lines
                 .iter()
-                .filter(|line| line.starts_with('│'))
+                .filter(|line| line.trim_start().starts_with('│'))
                 .count(),
             7
         );
@@ -9190,5 +9675,477 @@ mod tests {
             video_card_line_count(&video, 90, feed),
             video_card_line_count(&video, 90, ConversationPresentation::Bubbles) + 12
         );
+    }
+
+    fn photo_message(
+        dir: &Path,
+        id: &str,
+        sender_id: &str,
+        minute: u32,
+        is_from_me: bool,
+        caption: Option<&str>,
+    ) -> Message {
+        let photo = dir.join(format!("{id}.jpg"));
+        write_test_jpeg(&photo, 160, 90);
+        let mut message = text_message(
+            id,
+            &arc_str("mock:chat:album"),
+            &arc_str("mock:local"),
+            sender(sender_id, sender_id),
+            "",
+            10,
+            minute,
+            is_from_me,
+        );
+        message.content = Content::Image(chat_core::Media {
+            id: arc_str(id),
+            file_name: arc_str(&format!("{id}.jpg")),
+            mime_type: arc_str("image/jpeg"),
+            size_bytes: Some(2048),
+            caption: caption.map(arc_str),
+            local_path: Some(photo),
+            thumbnail: None,
+        });
+        message
+    }
+
+    fn render_bubbles(
+        messages: &[Message],
+        width: u16,
+        selected: Option<&str>,
+        cache: &mut MediaPreviewCache,
+    ) -> MessageListRender {
+        build_message_lines(
+            messages,
+            width,
+            0,
+            1000,
+            selected,
+            &HashSet::new(),
+            &HashMap::new(),
+            cache,
+            &LinkMetadataCache::default(),
+            Theme::default(),
+        )
+    }
+
+    /// Album tiles per rendered row, top to bottom.
+    fn album_rows(hits: &[MediaHit]) -> Vec<usize> {
+        let mut rows: Vec<(usize, usize)> = Vec::new();
+        for hit in hits.iter().filter(|hit| hit.cover) {
+            match rows.last_mut() {
+                Some((line, count)) if *line == hit.start_line => *count += 1,
+                _ => rows.push((hit.start_line, 1)),
+            }
+        }
+        rows.into_iter().map(|(_, count)| count).collect()
+    }
+
+    /// Photos sent in a row by one person share a row of uniform tiles, and
+    /// each tile is cropped to fill its frame once decoded.
+    #[test]
+    fn consecutive_photos_share_a_row_of_filled_tiles() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let messages: Vec<Message> = (0..3)
+            .map(|index| {
+                photo_message(
+                    dir.path(),
+                    &format!("p{index}"),
+                    "alice",
+                    index,
+                    false,
+                    None,
+                )
+            })
+            .collect();
+
+        // Phase 1: nothing decoded. The row already has its final shape: a
+        // sender row, the framed tiles and the blank line after the message.
+        let mut cache = MediaPreviewCache::default();
+        let render = render_bubbles(&messages, 100, None, &mut cache);
+        let text = rendered_lines(&render.lines);
+        assert!(text.join("\n").contains("loading image"));
+        assert_eq!(render.lines.len(), 1 + ALBUM_TILE_ROWS as usize + 2 + 1);
+        assert_eq!(render.total_lines, render.lines.len());
+        assert_eq!(render.media_preview_requests.len(), 3);
+        for request in &render.media_preview_requests {
+            assert!(request.key.cover, "album tiles are cropped to fill");
+            assert_eq!(
+                (request.key.width, request.key.rows),
+                (ALBUM_TILE_WIDTH, ALBUM_TILE_ROWS)
+            );
+        }
+        assert_eq!(album_rows(&render.media_hits), vec![3]);
+        for (index, hit) in render.media_hits.iter().enumerate() {
+            let left =
+                SELECTION_GUTTER_WIDTH + index as u16 * (ALBUM_TILE_OUTER_WIDTH + ALBUM_TILE_GAP);
+            assert_eq!(hit.start_col, left);
+            assert_eq!(hit.end_col, left + ALBUM_TILE_OUTER_WIDTH);
+            assert_eq!(hit.preview_start_col, left + 1);
+            assert_eq!(hit.preview_end_col, left + 1 + ALBUM_TILE_WIDTH);
+            assert_eq!(hit.end_line - hit.start_line + 1, ALBUM_TILE_ROWS as usize);
+            // The frame is drawn exactly around the hit's preview columns.
+            let frame_top: Vec<char> = text[hit.start_line - 1].chars().collect();
+            assert_eq!(frame_top[hit.start_col as usize], '╭');
+            assert_eq!(frame_top[hit.end_col as usize - 1], '╮');
+        }
+
+        // Phase 2: decodes land. The layout is unchanged and every tile is
+        // painted edge to edge although the photos are landscape.
+        let requests = render.media_preview_requests;
+        complete_preview_requests(&mut cache, requests);
+        let decoded = render_bubbles(&messages, 100, None, &mut cache);
+        assert!(decoded.media_preview_requests.is_empty());
+        let decoded_text = rendered_lines(&decoded.lines);
+        assert!(!decoded_text.join("\n").contains("loading image"));
+        assert_eq!(decoded.lines.len(), render.lines.len());
+        let middle = decoded.media_hits[0].start_line + ALBUM_TILE_ROWS as usize / 2;
+        let cells: Vec<&str> = decoded_text[middle].split('│').collect();
+        // gutter, tile, gap, tile, gap, tile, nothing after the last border
+        assert_eq!(cells.len(), 7, "{:?}", decoded_text[middle]);
+        for tile in [cells[1], cells[3], cells[5]] {
+            assert_eq!(tile.chars().count(), ALBUM_TILE_WIDTH as usize);
+            assert!(!tile.contains(' '), "tile not filled: {tile:?}");
+        }
+    }
+
+    /// The line-count pass and the renderer agree for every album size and
+    /// pane width, and rows are balanced instead of leaving one orphan.
+    #[test]
+    fn album_layout_matches_line_count_and_balances_rows() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cases: [(usize, u16, Vec<usize>); 9] = [
+            (2, 120, vec![2]),
+            (3, 120, vec![3]),
+            (4, 120, vec![2, 2]),
+            (5, 120, vec![3, 2]),
+            (7, 120, vec![3, 3, 1]),
+            // Room for two tiles only.
+            (3, 60, vec![2, 1]),
+            (5, 60, vec![2, 2, 1]),
+            // Too narrow for two tiles: every photo keeps its own card.
+            (3, 40, vec![]),
+            (1, 120, vec![]),
+        ];
+        for is_from_me in [false, true] {
+            for (count, width, expected_rows) in &cases {
+                let messages: Vec<Message> = (0..*count)
+                    .map(|index| {
+                        photo_message(
+                            dir.path(),
+                            &format!("p{index}"),
+                            "alice",
+                            index as u32,
+                            is_from_me,
+                            (index == 1).then_some("Second photo, with a caption to wrap"),
+                        )
+                    })
+                    .collect();
+                let label = format!("{count} photos, width {width}, from_me {is_from_me}");
+                let mut cache = MediaPreviewCache::default();
+                let render = render_bubbles(&messages, *width, None, &mut cache);
+                assert_eq!(render.lines.len(), render.total_lines, "{label}");
+                assert_eq!(
+                    render.total_lines,
+                    message_line_count(&messages, *width, &LinkMetadataCache::default()),
+                    "{label}"
+                );
+                assert_eq!(&album_rows(&render.media_hits), expected_rows, "{label}");
+                assert_eq!(render.media_hits.len(), *count, "{label}");
+                assert_eq!(render.message_hits.len(), *count, "{label}");
+                for line in &render.lines {
+                    assert!(line_width(line) <= *width as usize, "{label}");
+                }
+                // Own albums end at the gutter on the right edge.
+                if is_from_me && !expected_rows.is_empty() {
+                    let last = render.media_hits.last().expect("tile hit");
+                    assert_eq!(last.end_col, width - SELECTION_GUTTER_WIDTH, "{label}");
+                }
+                // Decoding changes no line count either.
+                let requests = render.media_preview_requests;
+                complete_preview_requests(&mut cache, requests);
+                let decoded = render_bubbles(&messages, *width, None, &mut cache);
+                assert_eq!(decoded.lines.len(), render.total_lines, "{label}");
+            }
+        }
+    }
+
+    /// Selecting a tile marks that tile only and moves nothing: the frame,
+    /// the image and the click areas stay where they were.
+    #[test]
+    fn selecting_an_album_tile_marks_it_without_moving_anything() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let messages: Vec<Message> = (0..3)
+            .map(|index| {
+                photo_message(
+                    dir.path(),
+                    &format!("p{index}"),
+                    "alice",
+                    index,
+                    false,
+                    None,
+                )
+            })
+            .collect();
+        let mut cache = MediaPreviewCache::default();
+        let plain = render_bubbles(&messages, 100, None, &mut cache);
+        let selected = render_bubbles(&messages, 100, Some("p1"), &mut cache);
+
+        assert_eq!(plain.lines.len(), selected.lines.len());
+        for (before, after) in plain.lines.iter().zip(&selected.lines) {
+            assert_eq!(line_width(before), line_width(after));
+        }
+        for (before, after) in plain.media_hits.iter().zip(&selected.media_hits) {
+            assert_eq!(
+                (before.start_col, before.end_col, before.start_line),
+                (after.start_col, after.end_col, after.start_line)
+            );
+        }
+
+        let text = rendered_lines(&selected.lines);
+        let hit = &selected.media_hits[1];
+        let frame_top: Vec<char> = text[hit.start_line - 1].chars().collect();
+        assert_eq!(frame_top[hit.start_col as usize], '┏');
+        assert_eq!(frame_top[hit.end_col as usize - 1], '┓');
+        assert_eq!(frame_top.iter().filter(|c| **c == '┏').count(), 1);
+        assert_eq!(frame_top.iter().filter(|c| **c == '╭').count(), 2);
+        // The gutter bar marks the row; nothing is marked when unselected.
+        assert!(text[hit.start_line].starts_with("▏ "));
+        assert!(!rendered_lines(&plain.lines).join("").contains('▏'));
+
+        // Every tile is its own message with its own click columns.
+        let ids: Vec<&str> = selected
+            .message_hits
+            .iter()
+            .map(|hit| hit.message_id.as_ref())
+            .collect();
+        assert_eq!(ids, vec!["p0", "p1", "p2"]);
+        for (message_hit, media_hit) in selected.message_hits.iter().zip(&selected.media_hits) {
+            let tile = message_hit
+                .line_hits
+                .iter()
+                .find(|line_hit| line_hit.line == media_hit.start_line)
+                .expect("tile row is clickable");
+            assert_eq!(
+                (tile.start_col, tile.end_col),
+                (media_hit.start_col, media_hit.end_col)
+            );
+        }
+    }
+
+    /// Selecting any bubble message leaves its frame and its image hit where
+    /// they were: the selection bar lives in an always reserved gutter.
+    #[test]
+    fn selection_bar_uses_a_reserved_gutter_and_never_shifts_messages() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        for is_from_me in [false, true] {
+            let messages = vec![photo_message(
+                dir.path(),
+                "solo",
+                "alice",
+                0,
+                is_from_me,
+                None,
+            )];
+            let mut cache = MediaPreviewCache::default();
+            let first = render_bubbles(&messages, 80, None, &mut cache);
+            complete_preview_requests(&mut cache, first.media_preview_requests);
+            let plain = render_bubbles(&messages, 80, None, &mut cache);
+            let selected = render_bubbles(&messages, 80, Some("solo"), &mut cache);
+
+            for render in [&plain, &selected] {
+                let hit = &render.media_hits[0];
+                // A middle row: the top one has the photo's rounded corners.
+                let middle = (hit.start_line + hit.end_line) / 2;
+                // Lines are aligned by the paragraph; resolve the columns.
+                let line = &render.lines[middle];
+                let width = line_width(line) as u16;
+                let line_start = aligned_line_start_col(line, width, 80);
+                let row: Vec<char> = rendered_lines(&render.lines)[middle].chars().collect();
+                let at = |column: u16| row[(column - line_start) as usize];
+                assert_eq!(at(hit.start_col), '│', "from_me {is_from_me}");
+                assert_eq!(at(hit.end_col - 1), '│', "from_me {is_from_me}");
+                assert_ne!(
+                    at(hit.preview_start_col),
+                    ' ',
+                    "image starts inside the frame"
+                );
+            }
+            let (before, after) = (&plain.media_hits[0], &selected.media_hits[0]);
+            assert_eq!(
+                (before.start_col, before.end_col, before.preview_start_col),
+                (after.start_col, after.end_col, after.preview_start_col)
+            );
+            for (before, after) in plain.lines.iter().zip(&selected.lines) {
+                assert_eq!(line_width(before), line_width(after));
+            }
+        }
+    }
+
+    /// Only an unbroken run of plain photos from one sender forms an album.
+    #[test]
+    fn albums_stop_at_other_senders_replies_and_other_content() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let photo = |id: &str, sender_id: &str, minute: u32| {
+            photo_message(dir.path(), id, sender_id, minute, false, None)
+        };
+        let mut reply = photo("reply", "alice", 3);
+        reply.reply_to = Some(arc_str("an-older-message"));
+        let mut text = photo("text", "alice", 5);
+        text.content = Content::Text(arc_str("not a photo"));
+        let messages = vec![
+            photo("a0", "alice", 0),
+            photo("a1", "alice", 1),
+            photo("b0", "bob", 2),
+            reply,
+            photo("a2", "alice", 4),
+            text,
+            photo("a3", "alice", 6),
+        ];
+
+        let mut cache = MediaPreviewCache::default();
+        let render = render_bubbles(&messages, 120, None, &mut cache);
+        assert_eq!(album_rows(&render.media_hits), vec![2]);
+        assert_eq!(render.media_hits.len(), 6);
+        assert_eq!(render.lines.len(), render.total_lines);
+        assert_eq!(render.message_hits.len(), messages.len());
+
+        // The Status feed and the Slack-style layout never group photos.
+        for presentation in [
+            ConversationPresentation::StatusFeed { media_rows: 16 },
+            ConversationPresentation::Flat,
+        ] {
+            let mut cache = MediaPreviewCache::default();
+            let render = build_message_lines_with_presentation(
+                &messages[..2],
+                120,
+                0,
+                1000,
+                None,
+                &HashSet::new(),
+                &HashMap::new(),
+                &mut cache,
+                &LinkMetadataCache::default(),
+                Theme::default(),
+                presentation,
+            );
+            assert_eq!(render.media_hits.len(), 2);
+            assert!(render.media_hits.iter().all(|hit| !hit.cover));
+        }
+    }
+
+    /// Captions go below their row, reactions under their own photo, and an
+    /// own album shows one status row after its last row.
+    #[test]
+    fn album_shows_captions_reactions_and_a_single_status_row() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut messages: Vec<Message> = (0..4)
+            .map(|index| {
+                photo_message(
+                    dir.path(),
+                    &format!("p{index}"),
+                    "me",
+                    index,
+                    true,
+                    (index == 0).then_some("Trip to Sinaia"),
+                )
+            })
+            .collect();
+        messages[3].reactions = vec![chat_core::Reaction {
+            emoji: arc_str("👍"),
+            senders: vec![arc_str("alice")],
+        }];
+
+        let mut cache = MediaPreviewCache::default();
+        let render = render_bubbles(&messages, 120, Some("p3"), &mut cache);
+        let text = rendered_lines(&render.lines);
+        assert_eq!(album_rows(&render.media_hits), vec![2, 2]);
+        assert_eq!(render.lines.len(), render.total_lines);
+
+        // One sender row, and one status row carrying the last photo's time.
+        assert_eq!(text.iter().filter(|line| line.contains("(me)")).count(), 1);
+        let time = format_message_time(messages[3].timestamp);
+        let status_rows: Vec<usize> = text
+            .iter()
+            .enumerate()
+            .filter(|(index, line)| *index > 0 && line.contains(&time))
+            .map(|(index, _)| index)
+            .collect();
+        assert_eq!(status_rows.len(), 1, "{text:?}");
+
+        // The caption sits right under the first row and selects its photo.
+        let caption_line = text
+            .iter()
+            .position(|line| line.contains("Trip to Sinaia"))
+            .expect("caption row");
+        assert_eq!(caption_line, render.media_hits[0].end_line + 2);
+        assert!(
+            render.message_hits[0]
+                .line_hits
+                .iter()
+                .any(|hit| hit.line == caption_line)
+        );
+        assert!(
+            render.message_hits[1]
+                .line_hits
+                .iter()
+                .all(|hit| hit.line != caption_line)
+        );
+
+        // The reaction is drawn under the fourth photo, inside its columns.
+        let reaction_line = render.media_hits[3].end_line + 2;
+        let reaction_row = &render.lines[reaction_line];
+        let row_start =
+            aligned_line_start_col(reaction_row, line_width(reaction_row) as u16, 120) as usize;
+        let reaction_col = row_start
+            + UnicodeWidthStr::width(text[reaction_line].split('👍').next().unwrap_or_default());
+        assert!(
+            (render.media_hits[3].start_col as usize..render.media_hits[3].end_col as usize)
+                .contains(&reaction_col),
+            "reaction at {reaction_col}: {:?}",
+            text[reaction_line]
+        );
+        // Only the selected row carries the bar.
+        assert!(text[render.media_hits[3].start_line].ends_with(" ▕"));
+        assert!(!text[render.media_hits[0].start_line].ends_with(" ▕"));
+    }
+
+    /// Scrolling to a photo inside an album finds the row that holds it.
+    #[test]
+    fn album_members_resolve_to_their_row_start_line() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let messages: Vec<Message> = (0..5)
+            .map(|index| {
+                photo_message(
+                    dir.path(),
+                    &format!("p{index}"),
+                    "alice",
+                    index,
+                    false,
+                    None,
+                )
+            })
+            .collect();
+        let metadata = LinkMetadataCache::default();
+        let mut layout = MessageLayoutCache::default();
+        let mut start = |id: &str| {
+            cached_message_start_line(
+                &messages,
+                120,
+                &metadata,
+                0,
+                &mut layout,
+                ConversationPresentation::Bubbles,
+                id,
+            )
+        };
+        // Rows of 3 + 2: the first row has the sender row above its tiles.
+        let first_row = 0;
+        let second_row = 1 + ALBUM_TILE_ROWS as usize + 2;
+        assert_eq!(start("p0"), Some(first_row));
+        assert_eq!(start("p2"), Some(first_row));
+        assert_eq!(start("p3"), Some(second_row));
+        assert_eq!(start("p4"), Some(second_row));
+        assert_eq!(start("missing"), None);
     }
 }
