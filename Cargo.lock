@@ -430,6 +430,7 @@ dependencies = [
  "clap",
  "clickup",
  "core",
+ "mcp",
  "serde",
  "serde_json",
  "slack",
@@ -1799,6 +1800,13 @@ dependencies = [
 [[package]]
 name = "mcp"
 version = "0.7.0"
+dependencies = [
+ "anyhow",
+ "chrono",
+ "core",
+ "serde_json",
+ "tokio",
+]
 
 [[package]]
 name = "memchr"

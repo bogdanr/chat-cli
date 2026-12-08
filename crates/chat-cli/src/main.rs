@@ -137,6 +137,15 @@ enum Command {
         #[command(subcommand)]
         action: NotificationCommand,
     },
+    /// Serve the connected Slack workspaces to AI agents over MCP (stdio).
+    ///
+    /// Reuses the accounts already signed in to chat-cli. It never starts
+    /// realtime delivery, so it can run alongside the TUI.
+    Mcp {
+        /// Expose only read tools; never send messages.
+        #[arg(long)]
+        read_only: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -181,6 +190,10 @@ async fn async_main() -> Result<()> {
         Some(path) => Store::open(path).await?,
         None => Store::open_default().await?,
     };
+
+    if let Some(Command::Mcp { read_only }) = &args.command {
+        return run_mcp_server(&args, &store, *read_only).await;
+    }
 
     if let Some(command) = &args.command {
         handle_command(command, &store).await?;
@@ -250,7 +263,73 @@ fn configure_diagnostic_log(args: &Args) {
 async fn handle_command(command: &Command, store: &Store) -> Result<()> {
     match command {
         Command::Notifications { action } => handle_notification_command(action, store).await,
+        Command::Mcp { .. } => bail!("the mcp command is handled before other commands"),
     }
+}
+
+/// Run the MCP server over stdio for every Slack workspace chat-cli knows.
+///
+/// stdout carries the protocol, so diagnostics go to stderr only. Stored
+/// accounts are read but never migrated or rewritten: the TUI may be running
+/// against the same database.
+async fn run_mcp_server(args: &Args, store: &Store, read_only: bool) -> Result<()> {
+    let persisted_accounts = store.get_account_configs().await?;
+    let mut providers: Vec<Arc<SlackProvider>> = Vec::new();
+    for options in slack_provider_options(args, &persisted_accounts, false)? {
+        if !options.has_configured_credentials() {
+            continue;
+        }
+        let provider = SlackProvider::with_options(options)?;
+        provider.disable_background_sync();
+        providers.push(Arc::new(provider));
+    }
+    if providers.is_empty() {
+        eprintln!(
+            "chat-cli mcp: no signed-in Slack workspaces found; connect one in chat-cli first"
+        );
+    }
+
+    let mut connecting = tokio::task::JoinSet::new();
+    for provider in &providers {
+        let provider = Arc::clone(provider);
+        connecting.spawn(async move {
+            let result = provider.connect().await;
+            (provider, result)
+        });
+    }
+    while let Some(joined) = connecting.join_next().await {
+        let (provider, result) = joined.context("joining Slack connect task")?;
+        match result {
+            // Warm the chat list so direct-message names are resolved by the
+            // time an agent first lists chats.
+            Ok(()) if provider.is_connected() => {
+                tokio::spawn(async move {
+                    let _ = provider.chats().await;
+                });
+            }
+            Ok(()) => eprintln!(
+                "chat-cli mcp: {} needs signing in again in chat-cli",
+                provider.account_info().display_name
+            ),
+            Err(error) => eprintln!(
+                "chat-cli mcp: could not connect {}: {error:#}",
+                provider.account_info().display_name
+            ),
+        }
+    }
+
+    let providers = providers
+        .into_iter()
+        .map(|provider| provider as Arc<dyn Provider>)
+        .collect();
+    let server = mcp::McpServer::new(
+        providers,
+        mcp::ServerOptions {
+            read_only,
+            ..mcp::ServerOptions::default()
+        },
+    );
+    Arc::new(server).serve_stdio().await
 }
 
 async fn handle_notification_command(action: &NotificationCommand, store: &Store) -> Result<()> {

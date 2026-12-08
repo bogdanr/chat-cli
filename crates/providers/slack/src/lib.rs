@@ -190,6 +190,10 @@ pub struct SlackProvider {
     api_client: Arc<dyn SlackApiClient>,
     events: EventBus,
     connected: AtomicBool,
+    /// Whether `connect` starts realtime delivery and polling loops. Tool-only
+    /// hosts (the MCP server) turn this off: a second Socket Mode connection
+    /// would make Slack split events between it and a running TUI.
+    background_sync: AtomicBool,
     realtime_task: RwLock<Option<JoinHandle<()>>>,
     history_poll_task: RwLock<Option<JoinHandle<()>>>,
     dm_poll_task: RwLock<Option<JoinHandle<()>>>,
@@ -3075,6 +3079,7 @@ impl SlackProvider {
             api_client,
             events: EventBus::new(),
             connected: AtomicBool::new(false),
+            background_sync: AtomicBool::new(true),
             realtime_task: RwLock::new(None),
             history_poll_task: RwLock::new(None),
             dm_poll_task: RwLock::new(None),
@@ -3085,6 +3090,13 @@ impl SlackProvider {
 
     pub fn options(&self) -> SlackProviderOptions {
         read_lock(&self.options).clone()
+    }
+
+    /// Stop `connect` from starting realtime delivery (Socket Mode) and the
+    /// history/DM/read-state polling loops. Request/response calls (chats,
+    /// history, send, ...) keep working. Must be called before `connect`.
+    pub fn disable_background_sync(&self) {
+        self.background_sync.store(false, Ordering::Release);
     }
 
     pub fn capabilities(&self) -> SlackCapabilities {
@@ -4512,7 +4524,12 @@ impl Provider for SlackProvider {
                         options.auth_mode.supports_realtime(),
                     ),
                 );
-                if capabilities.can_realtime {
+                if !self.background_sync.load(Ordering::Acquire) {
+                    slack_diagnostic_log(
+                        "slack.connect.background_sync_disabled",
+                        format!("account={}", self.id),
+                    );
+                } else if capabilities.can_realtime {
                     self.start_realtime();
                     self.start_dm_polling();
                 } else if capabilities.can_read_history {
