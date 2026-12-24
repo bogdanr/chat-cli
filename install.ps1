@@ -86,7 +86,8 @@
 
     Write-Host ''
     Write-Host 'Start it:            chat-cli'
-    & $exe demo --help *> $null
-    if ($LASTEXITCODE -eq 0) { Write-Host 'Look around first:   chat-cli demo' }
+    # Look in the help instead of trying the command: Windows PowerShell turns
+    # anything a program writes to stderr into an error that stops the script.
+    if ((& $exe --help) -match '^\s+demo\b') { Write-Host 'Look around first:   chat-cli demo' }
     $global:LASTEXITCODE = 0
 }
