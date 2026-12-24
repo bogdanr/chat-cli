@@ -40,6 +40,8 @@ const WHATSAPP_UNREAD_RECONCILE_SPACING: Duration = Duration::from_millis(1_500)
 const WHATSAPP_EDIT_WINDOW_MINUTES: i64 = 20;
 
 pub mod bridge;
+#[cfg(target_env = "musl")]
+mod musl_start;
 
 const PROVIDER_ID: &str = "whatsapp:bridge";
 const INBOX_CHAT_ID: &str = "whatsapp:bridge:inbox";

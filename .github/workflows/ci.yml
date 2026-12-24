@@ -133,8 +133,8 @@ jobs:
         run: |
           set -euo pipefail
           musl=target/x86_64-unknown-linux-musl/release/chat-cli
-          target/release/chat-cli --version
-          "$musl" --version
+          scripts/check-starts.sh target/release/chat-cli
+          scripts/check-starts.sh "$musl"
           if readelf -lW "$musl" | grep INTERP; then
             echo "the musl binary is not self-contained" >&2
             exit 1

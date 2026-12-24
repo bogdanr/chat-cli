@@ -2,6 +2,11 @@
 
 What changed for people who use chat-cli. Newest first.
 
+## Unreleased
+
+- The `linux-musl` binary, used on Alpine and on systems with an older glibc,
+  no longer crashes right after it starts.
+
 ## 0.8.0 - 2026-12-24
 
 ### Added
@@ -29,7 +34,6 @@ What changed for people who use chat-cli. Newest first.
 
 - Pane borders broken by some emoji in kitty.
 - Raw link and mention markup in the chat list previews.
-- The `linux-musl` binary did not start on systems without musl.
 
 ## 0.7.0 - 2026-12-06
 

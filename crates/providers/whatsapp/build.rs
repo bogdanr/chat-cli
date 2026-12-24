@@ -15,6 +15,17 @@ fn main() {
 
     assert!(status.success(), "go build failed");
 
+    // See src/musl_start.rs, which runs what is moved here.
+    if env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("musl") {
+        let status = Command::new("objcopy")
+            .arg("--rename-section")
+            .arg(".init_array=go_init_array,alloc,load,data,contents")
+            .arg(&archive)
+            .status()
+            .expect("failed to execute objcopy");
+        assert!(status.success(), "objcopy failed");
+    }
+
     println!("cargo:rerun-if-changed=go/go.mod");
     println!("cargo:rerun-if-changed=go/go.sum");
     println!("cargo:rerun-if-changed=go/bridge.go");
