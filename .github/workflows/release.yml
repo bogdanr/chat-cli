@@ -90,6 +90,7 @@ jobs:
       - name: Upload to release
         uses: softprops/action-gh-release@v2
         with:
+          make_latest: "false"
           body_path: dist/notes.md
           files: |
             dist/chat-cli-x86_64-linux-gnu.tar.gz
@@ -140,6 +141,7 @@ jobs:
       - name: Upload to release
         uses: softprops/action-gh-release@v2
         with:
+          make_latest: "false"
           files: |
             dist/chat-cli-${{ matrix.arch }}-macos.tar.gz
             dist/chat-cli-${{ matrix.arch }}-macos.sha256
@@ -189,9 +191,22 @@ jobs:
       - name: Upload to release
         uses: softprops/action-gh-release@v2
         with:
+          make_latest: "false"
           files: |
             dist/chat-cli-x86_64-windows.zip
             dist/chat-cli-x86_64-windows.sha256
+
+  # The installers download from the latest release, so it only becomes the
+  # latest once every binary is there.
+  mark-latest:
+    name: Make this the latest release
+    needs: [linux, macos, windows]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Mark as latest
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release edit "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --latest
 
   publish-crate:
     name: Publish crates.io stub (binstall metadata)
