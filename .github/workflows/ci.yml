@@ -122,8 +122,23 @@ jobs:
           CC: x86_64-linux-musl-gcc
           CC_x86_64_unknown_linux_musl: x86_64-linux-musl-gcc
           CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER: x86_64-linux-musl-gcc
+          # musl-gcc ignores -static-pie and links a binary that asks for
+          # /lib/ld-musl-x86_64.so.1, which only musl distributions have.
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_RUSTFLAGS: -C relocation-model=static
           CGO_ENABLED: "1"
         run: cargo build --release -p chat-cli --target x86_64-unknown-linux-musl
+
+      - name: Check that both binaries start
+        shell: bash
+        run: |
+          set -euo pipefail
+          musl=target/x86_64-unknown-linux-musl/release/chat-cli
+          target/release/chat-cli --version
+          "$musl" --version
+          if readelf -lW "$musl" | grep INTERP; then
+            echo "the musl binary is not self-contained" >&2
+            exit 1
+          fi
 
       - name: Package Linux binaries
         shell: bash
