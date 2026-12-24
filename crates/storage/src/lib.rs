@@ -159,6 +159,9 @@ pub struct AppSettings {
     /// seen) and activity statistics computed from local history. Turn off
     /// for privacy, for example while screen-sharing.
     pub show_member_activity: bool,
+    /// Whether the right-hand Details pane is shown in the wide layout.
+    /// Hiding it gives the conversation the room; a thread still opens it.
+    pub show_details_pane: bool,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
@@ -255,6 +258,7 @@ impl Default for AppSettings {
             auto_reset_filter: true,
             send_read_status: true,
             show_member_activity: true,
+            show_details_pane: true,
         }
     }
 }
@@ -286,6 +290,7 @@ impl<'de> Deserialize<'de> for AppSettings {
             auto_reset_filter: bool,
             send_read_status: bool,
             show_member_activity: bool,
+            show_details_pane: bool,
         }
 
         impl Default for AppSettingsCompat {
@@ -311,6 +316,7 @@ impl<'de> Deserialize<'de> for AppSettings {
                     auto_reset_filter: defaults.auto_reset_filter,
                     send_read_status: defaults.send_read_status,
                     show_member_activity: defaults.show_member_activity,
+                    show_details_pane: defaults.show_details_pane,
                 }
             }
         }
@@ -344,6 +350,7 @@ impl<'de> Deserialize<'de> for AppSettings {
             auto_reset_filter: compat.auto_reset_filter,
             send_read_status: compat.send_read_status,
             show_member_activity: compat.show_member_activity,
+            show_details_pane: compat.show_details_pane,
         })
     }
 }

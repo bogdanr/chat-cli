@@ -366,6 +366,14 @@ struct MessageLayoutEntry {
     start_line: usize,
     line_count: usize,
     grouped: bool,
+    /// Lines drawn above the message that belong to the timeline, not to
+    /// the message: a day separator and/or the "New messages" divider.
+    /// Counted in `line_count`.
+    day_separator: bool,
+    unread_divider: bool,
+    /// Whether a blank line follows the message. Consecutive messages from
+    /// one person stack without it.
+    trailing_spacer: bool,
     /// Set when this entry is one row of a photo album: it then lays out
     /// `span` consecutive messages starting at `message_index`.
     album: Option<AlbumRow>,
@@ -375,6 +383,11 @@ impl MessageLayoutEntry {
     /// How many consecutive messages this entry lays out.
     fn span(&self) -> usize {
         self.album.map_or(1, |album| album.span)
+    }
+
+    /// How many timeline lines precede the message inside this entry.
+    fn leading_lines(&self) -> usize {
+        usize::from(self.day_separator) + usize::from(self.unread_divider)
     }
 }
 
@@ -423,6 +436,8 @@ pub struct MessageLayoutCache {
     validated_token: Option<u64>,
     /// Voter names and pending poll selections, applied at render time.
     pub poll_ui: PollUi,
+    /// The message the "New messages" divider is drawn above, if any.
+    unread_anchor: Option<MessageId>,
 }
 
 impl MessageLayoutCache {
@@ -440,6 +455,16 @@ impl MessageLayoutCache {
     /// the first cache validation is reused by later lookups in the same frame,
     /// avoiding repeated whole-history hashing (the layout hash currently runs
     /// 3-4 times per draw).
+    /// Sets the message the "New messages" divider sits above. The divider
+    /// takes a line, so a change invalidates the layout.
+    pub fn set_unread_anchor(&mut self, anchor: Option<MessageId>) {
+        if self.unread_anchor != anchor {
+            self.unread_anchor = anchor;
+            self.key = None;
+            self.validated_token = None;
+        }
+    }
+
     pub fn begin_frame(&mut self, token: u64) {
         self.frame_token = Some(token);
     }
@@ -710,7 +735,11 @@ fn rebuild_message_layout_cache(
         .collect();
     cache.thread_summaries = thread_summaries(messages);
 
+    // The Status feed is ordered by person, not by time: no day separators.
+    let day_separators = !matches!(presentation, ConversationPresentation::StatusFeed { .. });
+    let local_day = |message: &Message| message.timestamp.with_timezone(&Local).date_naive();
     let mut previous_sender: Option<&Arc<str>> = None;
+    let mut previous_day = None;
     let mut message_index = 0;
     while message_index < messages.len() {
         let message = &messages[message_index];
@@ -719,8 +748,17 @@ fn rebuild_message_layout_cache(
             continue;
         }
         let has_previous_message = previous_sender.is_some();
-        let grouped =
-            previous_sender.is_some_and(|previous| previous == &message.sender.platform_id);
+        let day = local_day(message);
+        let day_separator = day_separators && previous_day != Some(day);
+        previous_day = Some(day);
+        // A run of messages from one person shares one header, until the
+        // day changes.
+        let same_sender = !day_separator
+            && previous_sender.is_some_and(|previous| previous == &message.sender.platform_id);
+        // In bubbles the user's own messages need no header at all: they
+        // are right-aligned, tinted, and carry their time themselves.
+        let grouped = same_sender
+            || (message.is_from_me && presentation == ConversationPresentation::Bubbles);
         previous_sender = Some(&message.sender.platform_id);
 
         let run = album_run_len(
@@ -740,19 +778,25 @@ fn rebuild_message_layout_cache(
                 };
                 let row_grouped = grouped || !album.first;
                 let first_index = message_index + offset;
-                let line_count = album_row_line_count(
-                    &messages[first_index..first_index + span],
-                    album,
-                    row_grouped,
-                    content_width,
-                );
-                cache.entries.push(MessageLayoutEntry {
+                let members = &messages[first_index..first_index + span];
+                let unread_divider = cache
+                    .unread_anchor
+                    .as_ref()
+                    .is_some_and(|anchor| members.iter().any(|member| &member.id == anchor));
+                let mut entry = MessageLayoutEntry {
                     message_index: first_index,
                     start_line: cache.total_lines,
-                    line_count,
+                    line_count: 0,
                     grouped: row_grouped,
+                    day_separator: day_separator && album.first,
+                    unread_divider,
+                    trailing_spacer: album.last,
                     album: Some(album),
-                });
+                };
+                entry.line_count = entry.leading_lines()
+                    + album_row_line_count(members, album, row_grouped, content_width);
+                let line_count = entry.line_count;
+                cache.entries.push(entry);
                 cache.total_lines = cache.total_lines.saturating_add(line_count);
                 offset += span;
             }
@@ -760,22 +804,38 @@ fn rebuild_message_layout_cache(
             continue;
         }
 
-        let line_count = message_lines_len(
-            message,
-            grouped,
-            has_previous_message,
-            content_width,
-            link_metadata,
-            cache.thread_summaries.get(&message.id),
-            presentation,
-        );
-        cache.entries.push(MessageLayoutEntry {
+        // No blank line before the next message when it continues this
+        // person's run on the same day.
+        let trailing_spacer = !messages[message_index + 1..]
+            .iter()
+            .find(|next| !is_slack_thread_reply(next))
+            .is_some_and(|next| {
+                next.sender.platform_id == message.sender.platform_id
+                    && (!day_separators || local_day(next) == day)
+            });
+        let mut entry = MessageLayoutEntry {
             message_index,
             start_line: cache.total_lines,
-            line_count,
+            line_count: 0,
             grouped,
+            day_separator,
+            unread_divider: cache.unread_anchor.as_ref() == Some(&message.id),
+            trailing_spacer,
             album: None,
-        });
+        };
+        entry.line_count = entry.leading_lines()
+            + message_lines_len(
+                message,
+                grouped,
+                has_previous_message,
+                trailing_spacer,
+                content_width,
+                link_metadata,
+                cache.thread_summaries.get(&message.id),
+                presentation,
+            );
+        let line_count = entry.line_count;
+        cache.entries.push(entry);
         cache.total_lines = cache.total_lines.saturating_add(line_count);
         message_index += 1;
     }
@@ -831,9 +891,9 @@ fn build_message_lines_from_layout_cache(
         .saturating_sub(1);
 
     for entry in cache.entries.iter().skip(start_index) {
-        let message_start = entry.start_line;
-        let message_end_exclusive = message_start.saturating_add(entry.line_count);
-        if message_start >= render_end {
+        let entry_start = entry.start_line;
+        let message_end_exclusive = entry_start.saturating_add(entry.line_count);
+        if entry_start >= render_end {
             break;
         }
         let Some(message) = messages.get(entry.message_index) else {
@@ -843,6 +903,28 @@ fn build_message_lines_from_layout_cache(
         if message_end_exclusive <= render_start {
             continue;
         }
+        let mut leading = Vec::with_capacity(entry.leading_lines());
+        if entry.day_separator {
+            leading.push(timeline_divider_line(
+                &day_separator_label(message.timestamp, Local::now()),
+                content_width,
+                theme.muted(),
+            ));
+        }
+        if entry.unread_divider {
+            leading.push(timeline_divider_line(
+                UNREAD_DIVIDER_LABEL,
+                content_width,
+                theme.unread(),
+            ));
+        }
+        for (offset, line) in leading.into_iter().enumerate() {
+            let line_index = entry_start + offset;
+            if line_index >= scroll && line_index < render_end {
+                all_lines.push(line);
+            }
+        }
+        let message_start = entry_start + entry.leading_lines();
 
         if let Some(album) = entry.album {
             let Some(members) = messages.get(entry.message_index..entry.message_index + album.span)
@@ -859,7 +941,7 @@ fn build_message_lines_from_layout_cache(
                 unread_message_ids,
             );
             debug_assert_eq!(
-                row.lines.len(),
+                row.lines.len() + entry.leading_lines(),
                 entry.line_count,
                 "album row rendered a different height than the layout reserved"
             );
@@ -881,7 +963,8 @@ fn build_message_lines_from_layout_cache(
             message_start,
             selected,
             entry.grouped,
-            message_start > 0,
+            entry_start > 0,
+            entry.trailing_spacer,
             unread,
         );
         let line_hits = message_line_hits(
@@ -1490,13 +1573,14 @@ pub fn format_message_datetime(timestamp: chat_core::Timestamp) -> String {
         .to_string()
 }
 
+/// Border colour of a message: the user's own messages are always tinted,
+/// which is what sets them apart now that they have no header; incoming
+/// ones are tinted only while unread.
 pub fn bubble_accent(theme: Theme, is_from_me: bool, unread: bool) -> Style {
-    if unread {
-        if is_from_me {
-            Style::default().fg(theme.outgoing)
-        } else {
-            Style::default().fg(theme.incoming)
-        }
+    if is_from_me {
+        Style::default().fg(theme.outgoing)
+    } else if unread {
+        Style::default().fg(theme.incoming)
     } else {
         Style::default().fg(Color::DarkGray)
     }
@@ -1530,6 +1614,7 @@ struct MessageRenderContext<'a> {
     presentation: ConversationPresentation,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn message_lines(
     message: &Message,
     context: &mut MessageRenderContext<'_>,
@@ -1537,6 +1622,7 @@ fn message_lines(
     selected: bool,
     grouped: bool,
     has_previous_message: bool,
+    trailing_spacer: bool,
     unread: bool,
 ) -> Vec<Line<'static>> {
     if context.presentation == ConversationPresentation::Flat {
@@ -1559,8 +1645,19 @@ fn message_lines(
     context.content_width = bubble_content_width(pane_width);
     let media_hit_start = context.media_hits.len();
 
+    // A plain text bubble carries its time, edit mark and receipts in its
+    // bottom border; anything else keeps them on a line of their own.
+    // Day separators already say which day it is; the Status feed has none.
+    let dated = matches!(
+        context.presentation,
+        ConversationPresentation::StatusFeed { .. }
+    );
+    let footer = footer_embeds_in_bubble(message, context.content_width, dated)
+        .then(|| bubble_footer_text(message, dated));
+    let footer_style = context.theme.muted();
+    let footer_ref = footer.as_deref().map(|text| (text, footer_style));
     if !grouped {
-        lines.push(bubble_header_line(message, context));
+        lines.push(bubble_header_line(message, context, footer.is_none()));
     }
 
     if let Some(reply_to) = &message.reply_to {
@@ -1574,6 +1671,7 @@ fn message_lines(
                 accent_style,
                 context.theme,
                 color,
+                footer_ref,
             ));
         } else {
             let box_width = bubble_inner_width(context.content_width);
@@ -1589,6 +1687,13 @@ fn message_lines(
                 Some(&message.id),
             ));
         }
+    } else if let (Some(footer), Some(text)) = (footer_ref, reply_inline_text(&message.content)) {
+        lines.extend(text_bubble_lines(
+            &text,
+            context.content_width,
+            accent_style,
+            Some(footer),
+        ));
     } else {
         lines.extend(content_lines(
             &message.content,
@@ -1600,7 +1705,9 @@ fn message_lines(
         ));
     }
 
-    if let Some(status) = message_status_text(message, grouped) {
+    if footer.is_none()
+        && let Some(status) = message_status_text(message, grouped)
+    {
         lines.push(status_line(&status, context.theme.muted()));
     }
 
@@ -1627,7 +1734,7 @@ fn message_lines(
     }
     apply_selection_gutter(&mut lines, message.is_from_me, selected, context.theme);
 
-    if !lines.is_empty() {
+    if trailing_spacer && !lines.is_empty() {
         lines.push(Line::from(""));
     }
 
@@ -1684,7 +1791,11 @@ fn shift_media_hits(hits: &mut [MediaHit], offset: u16) {
 
 /// The sender row above a bubble message: avatar, name and, right-aligned to
 /// `context.content_width`, the time.
-fn bubble_header_line(message: &Message, context: &mut MessageRenderContext<'_>) -> Line<'static> {
+fn bubble_header_line(
+    message: &Message,
+    context: &mut MessageRenderContext<'_>,
+    show_time: bool,
+) -> Line<'static> {
     let mut header_spans = Vec::new();
     header_spans.extend(message_avatar_spans(&message.sender, context));
     header_spans.extend([
@@ -1695,6 +1806,9 @@ fn bubble_header_line(message: &Message, context: &mut MessageRenderContext<'_>)
         ),
         Span::raw(if message.is_from_me { " (me)" } else { "" }),
     ]);
+    if !show_time {
+        return Line::from(header_spans);
+    }
     // Own messages carry the marker on their per-bubble status line, so
     // only incoming headers show it (avoids a duplicate marker).
     let timestamp = if message.edited_at.is_some() && !message.is_from_me {
@@ -1711,6 +1825,66 @@ fn bubble_header_line(message: &Message, context: &mut MessageRenderContext<'_>)
         &[Span::styled(timestamp, context.theme.muted())],
     );
     Line::from(header_spans)
+}
+
+/// Whether the message is drawn as one plain text bubble, whose bottom
+/// border can carry the time. Media, cards, polls and text that may grow a
+/// link preview are laid out by their own renderers and keep a status row.
+///
+/// The footer must also fit the widest bubble the pane allows; in a very
+/// narrow pane it stays on its own row instead of being cut short.
+fn footer_embeds_in_bubble(message: &Message, content_width: u16, dated: bool) -> bool {
+    reply_inline_text(&message.content).is_some()
+        && UnicodeWidthStr::width(bubble_footer_text(message, dated).as_str())
+            < bubble_inner_width(content_width)
+}
+
+/// What a text bubble shows in its bottom border: the time, then the edit
+/// mark and delivery receipts when there are any.
+fn bubble_footer_text(message: &Message, dated: bool) -> String {
+    let mut parts = vec![if dated {
+        format_message_time(message.timestamp)
+    } else {
+        message
+            .timestamp
+            .with_timezone(&Local)
+            .format("%H:%M")
+            .to_string()
+    }];
+    if message.edited_at.is_some() {
+        parts.push(EDITED_MARKER.to_owned());
+    }
+    let receipts = receipt_summary(message);
+    if !receipts.is_empty() {
+        parts.push(receipts);
+    }
+    parts.join(" · ")
+}
+
+const UNREAD_DIVIDER_LABEL: &str = "New messages";
+
+/// `Today`, `Yesterday`, or the date; the year only when it is not this one.
+fn day_separator_label(timestamp: chat_core::Timestamp, now: DateTime<Local>) -> String {
+    let local = timestamp.with_timezone(&Local);
+    match local_days_ago(local, now) {
+        0 => "Today".to_owned(),
+        1 => "Yesterday".to_owned(),
+        _ if local.year() == now.year() => local.format("%A, %-d %B").to_string(),
+        _ => local.format("%A, %-d %B %Y").to_string(),
+    }
+}
+
+/// A full-width rule with `label` in its middle: `──── Today ────`.
+fn timeline_divider_line(label: &str, content_width: u16, style: Style) -> Line<'static> {
+    let width = content_width as usize;
+    let label = truncate_display(label, width.saturating_sub(4).max(1));
+    let rule = width.saturating_sub(UnicodeWidthStr::width(label.as_str()) + 2);
+    let left = rule / 2;
+    Line::from(Span::styled(
+        format!("{} {label} {}", "─".repeat(left), "─".repeat(rule - left)),
+        style,
+    ))
+    .alignment(Alignment::Left)
 }
 
 /// The status row under a bubble message, if it has one: time, edited marker
@@ -1903,7 +2077,7 @@ fn album_row_lines(
 
     if !grouped {
         context.content_width = inner_width;
-        lines.push(bubble_header_line(lead, context));
+        lines.push(bubble_header_line(lead, context, true));
         context.content_width = pane_width;
     }
 
@@ -2907,6 +3081,11 @@ struct UrlInText<'a> {
     url: &'a str,
 }
 
+/// The first link in `text`, without any Slack `<url|label>` wrapping.
+pub fn first_link(text: &str) -> Option<&str> {
+    first_url_in_text(text).map(|detected| detected.url)
+}
+
 fn first_url_in_text(text: &str) -> Option<UrlInText<'_>> {
     slack_url_in_text(text).or_else(|| text.split_whitespace().find_map(url_in_token))
 }
@@ -2996,7 +3175,7 @@ fn text_content_lines(
 ) -> Vec<Line<'static>> {
     match presentation {
         ConversationPresentation::Bubbles | ConversationPresentation::StatusFeed { .. } => {
-            text_bubble_lines(text, content_width, accent)
+            text_bubble_lines(text, content_width, accent, None)
         }
         ConversationPresentation::Flat => text_flat_lines(text, content_width, accent),
     }
@@ -3009,15 +3188,23 @@ fn text_flat_lines(text: &str, content_width: u16, _accent: Style) -> Vec<Line<'
         .collect()
 }
 
-fn text_bubble_lines(text: &str, content_width: u16, accent: Style) -> Vec<Line<'static>> {
+fn text_bubble_lines(
+    text: &str,
+    content_width: u16,
+    accent: Style,
+    footer: Option<(&str, Style)>,
+) -> Vec<Line<'static>> {
     let max_inner_width = bubble_inner_width(content_width);
     let wrapped = wrap_markdown_text(text, max_inner_width);
+    // A short message is widened just enough for its footer to fit.
+    let footer_width = footer.map_or(0, |(text, _)| UnicodeWidthStr::width(text) + 1);
     let inner_width = wrapped
         .iter()
         .map(|spans| spans_width(spans))
         .max()
         .unwrap_or_default()
         .max(BUBBLE_MIN_WIDTH.saturating_sub(4))
+        .max(footer_width)
         .min(max_inner_width.max(1));
 
     let mut lines = Vec::with_capacity(wrapped.len() + 2);
@@ -3025,8 +3212,30 @@ fn text_bubble_lines(text: &str, content_width: u16, accent: Style) -> Vec<Line<
     for spans in wrapped {
         lines.push(bubble_text_line(spans, inner_width, accent));
     }
-    lines.push(bubble_border_line('╰', '─', '╯', inner_width, accent));
+    lines.push(bubble_bottom_line(inner_width, accent, footer));
     lines
+}
+
+/// The bottom border of a bubble, with `footer` set into its right end:
+/// `╰───── 19:31 ╯`. A footer too long for the bubble is cut short.
+fn bubble_bottom_line(
+    inner_width: usize,
+    accent: Style,
+    footer: Option<(&str, Style)>,
+) -> Line<'static> {
+    let fill = inner_width + 2;
+    let footer = footer
+        .map(|(text, style)| (truncate_display(text, fill.saturating_sub(3)), style))
+        .filter(|(text, _)| !text.is_empty());
+    let Some((text, style)) = footer else {
+        return bubble_border_line('╰', '─', '╯', inner_width, accent);
+    };
+    let rule = fill.saturating_sub(UnicodeWidthStr::width(text.as_str()) + 2);
+    Line::from(vec![
+        Span::styled(format!("╰{}", "─".repeat(rule)), accent),
+        Span::styled(format!(" {text} "), style),
+        Span::styled("╯", accent),
+    ])
 }
 
 fn card_collection_lines(
@@ -5599,7 +5808,7 @@ fn format_media_size(media: &chat_core::Media) -> String {
     media.size_bytes.map(format_size).unwrap_or_default()
 }
 
-fn format_size(size: u64) -> String {
+pub(crate) fn format_size(size: u64) -> String {
     if size >= 1_000_000 {
         format!(" ({:.1} MB)", size as f64 / 1_000_000.0)
     } else if size >= 1_000 {
@@ -5983,7 +6192,7 @@ fn compact_reply_avatar_spans(
 /// Number of inner rows a reply quote box always occupies: the titled top
 /// border, exactly one snippet line, and the bottom border. Fixed so the
 /// line-count pass stays exact and independent of the (unbounded) snippet text.
-const QUOTE_BOX_ROWS: usize = 3;
+const QUOTE_BOX_ROWS: usize = 1;
 const QUOTE_MIN_BOX_WIDTH: usize = 8;
 
 /// Stable per-participant colors for reply quote boxes, emulating WhatsApp's
@@ -6059,9 +6268,9 @@ fn truncate_display(text: &str, max_width: usize) -> String {
     out
 }
 
-/// Builds the rows of a nested reply quote box: a titled top border carrying the
-/// quoted sender's name, a single muted snippet line, and a bottom border. Each
-/// returned row is exactly `box_width` display cells wide so it can be embedded
+/// The quoted message as one row, `▎Name: snippet`, in the quoted person's
+/// colour: a bar instead of a box, so a reply costs one line, not three.
+/// The row is exactly `box_width` display cells wide so it can be embedded
 /// directly (bubbles via `bubble_text_line`, flat via `slack_indented_line`).
 fn reply_quote_box_rows(
     preview: &ReplyPreview,
@@ -6070,38 +6279,22 @@ fn reply_quote_box_rows(
     color: Color,
 ) -> Vec<Vec<Span<'static>>> {
     let box_width = box_width.max(QUOTE_MIN_BOX_WIDTH);
-    let border_style = Style::default().fg(color);
-    let name_style = Style::default().fg(color).add_modifier(Modifier::BOLD);
-    let snippet_style = theme.muted();
-
-    // Top border: "┌─ {name} {dashes}┐" padded to exactly `box_width`.
-    let name_budget = box_width.saturating_sub(5).max(1);
-    let name = truncate_display(&preview.sender, name_budget);
+    let room = box_width.saturating_sub(1);
+    // The name may take up to half the row; the snippet gets the rest.
+    let name = truncate_display(&preview.sender, (room / 2).max(1));
     let name_width = UnicodeWidthStr::width(name.as_str());
-    let dashes = box_width.saturating_sub(5 + name_width).max(1);
-    let top = vec![
-        Span::styled("┌─ ".to_owned(), border_style),
-        Span::styled(name, name_style),
-        Span::styled(format!(" {}┐", "─".repeat(dashes)), border_style),
-    ];
-
-    // Single snippet line inside the box.
-    let snippet_width = box_width.saturating_sub(4).max(1);
-    let snippet = truncate_display(&preview.snippet, snippet_width);
-    let snippet_pad = snippet_width.saturating_sub(UnicodeWidthStr::width(snippet.as_str()));
-    let body = vec![
-        Span::styled("│ ".to_owned(), border_style),
-        Span::styled(snippet, snippet_style),
-        Span::raw(" ".repeat(snippet_pad)),
-        Span::styled(" │".to_owned(), border_style),
-    ];
-
-    let bottom = vec![Span::styled(
-        format!("└{}┘", "─".repeat(box_width.saturating_sub(2))),
-        border_style,
-    )];
-
-    vec![top, body, bottom]
+    let snippet = truncate_display(&preview.snippet, room.saturating_sub(name_width + 2));
+    let used = 1 + name_width + 2 + UnicodeWidthStr::width(snippet.as_str());
+    vec![vec![
+        Span::styled("▎".to_owned(), Style::default().fg(color)),
+        Span::styled(
+            name,
+            Style::default().fg(color).add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(": ".to_owned(), theme.muted()),
+        Span::styled(snippet, theme.muted()),
+        Span::raw(" ".repeat(box_width.saturating_sub(used))),
+    ]]
 }
 
 /// Builds one bubble that nests the reply quote box above the reply's own text
@@ -6113,6 +6306,7 @@ fn reply_text_bubble_lines(
     accent: Style,
     theme: Theme,
     color: Color,
+    footer: Option<(&str, Style)>,
 ) -> Vec<Line<'static>> {
     let inner_width = bubble_inner_width(content_width);
     let quote_rows = reply_quote_box_rows(preview, inner_width, theme, color);
@@ -6126,7 +6320,7 @@ fn reply_text_bubble_lines(
     for spans in wrapped {
         lines.push(bubble_text_line(spans, inner_width, accent));
     }
-    lines.push(bubble_border_line('╰', '─', '╯', inner_width, accent));
+    lines.push(bubble_bottom_line(inner_width, accent, footer));
     lines
 }
 
@@ -6202,10 +6396,12 @@ fn reply_quote_overhead_lines(message: &Message) -> usize {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn message_lines_len(
     message: &Message,
     grouped: bool,
     has_previous_message: bool,
+    trailing_spacer: bool,
     content_width: u16,
     link_metadata: &LinkMetadataCache,
     thread_summary: Option<&ThreadSummary>,
@@ -6228,13 +6424,17 @@ fn message_lines_len(
         + reply_quote_overhead_lines(message)
         + content_lines_len(&message.content, content_width, link_metadata, presentation)
         + usize::from(
-            message.is_from_me
-                || (grouped && message.edited_at.is_some())
-                || !receipt_summary(message).is_empty(),
+            !footer_embeds_in_bubble(
+                message,
+                content_width,
+                matches!(presentation, ConversationPresentation::StatusFeed { .. }),
+            ) && (message.is_from_me
+                    || (grouped && message.edited_at.is_some())
+                    || !receipt_summary(message).is_empty()),
         )
         + usize::from(!message.reactions.is_empty())
         + usize::from(thread_summary.is_some())
-        + 1
+        + usize::from(trailing_spacer)
 }
 
 fn slack_message_lines_len(
@@ -6742,13 +6942,31 @@ mod tests {
             .collect::<Vec<_>>()
             .join("\n");
 
-        let expected_first_time = format_message_time(messages[0].timestamp);
-        let expected_second_time = format_message_time(messages[1].timestamp);
+        // Each bubble carries its own clock time in its bottom border (the
+        // day separator above says which day), and the user's own messages
+        // have no sender row.
+        let clock = |message: &Message| {
+            message
+                .timestamp
+                .with_timezone(&Local)
+                .format("%H:%M")
+                .to_string()
+        };
         assert!(rendered.contains("First outgoing"));
         assert!(rendered.contains("Grouped outgoing"));
-        assert!(rendered.contains(&expected_first_time));
-        assert!(rendered.contains(&expected_second_time));
-        assert_eq!(rendered.matches("Me (me)").count(), 1);
+        for message in &messages {
+            let time = clock(message);
+            assert!(
+                rendered
+                    .lines()
+                    .any(|line| line.contains('╰') && line.contains(&time)),
+                "{rendered}"
+            );
+        }
+        assert_eq!(rendered.matches("(me)").count(), 0);
+        // Day separator, two stacked bubbles with nothing between them, and
+        // the blank line that ends the run.
+        assert_eq!(render.total_lines, 1 + 3 + 3 + 1);
     }
 
     #[test]
@@ -7134,7 +7352,8 @@ mod tests {
             "https://www.example.com/story?id=42"
         );
         assert!(card_lines.len() < 7);
-        assert_eq!(render.total_lines, 5);
+        // Day separator, sender row, a three-row bubble, a blank line.
+        assert_eq!(render.total_lines, 6);
     }
 
     #[test]
@@ -7290,7 +7509,8 @@ mod tests {
                 .iter()
                 .any(|line| line.contains("https://cdn.example.com/photo.jpg"))
         );
-        assert_eq!(render.total_lines, 14);
+        // One more than the card itself: the day separator.
+        assert_eq!(render.total_lines, 15);
     }
 
     #[test]
@@ -7509,7 +7729,8 @@ mod tests {
         assert!(card_lines.iter().all(|line| line.chars().count() == 46));
         assert_eq!(
             render.total_lines,
-            message_line_count(&[], 120, &LinkMetadataCache::default()) + 7
+            // The card's seven rows and the day separator.
+            message_line_count(&[], 120, &LinkMetadataCache::default()) + 8
         );
     }
 
@@ -7574,7 +7795,8 @@ mod tests {
                 .count(),
             7
         );
-        assert_eq!(render.total_lines, 11);
+        // Including the day separator.
+        assert_eq!(render.total_lines, 12);
     }
 
     #[test]
@@ -7919,7 +8141,8 @@ mod tests {
                 .iter()
                 .any(|line| line.contains("Outgoing flat message"))
         );
-        assert_eq!(render.total_lines, 3);
+        // Day separator, two messages and the spacer between them.
+        assert_eq!(render.total_lines, 4);
         assert!(
             rendered_lines.iter().any(|line| line.trim().is_empty()),
             "separate sender groups should have a spacer row: {rendered_lines:?}"
@@ -8468,7 +8691,8 @@ mod tests {
                 < second_line.find("Second flat message"),
             "timestamp should be at the left of grouped Slack content: {second_line}"
         );
-        assert_eq!(render.total_lines, 2);
+        // Day separator and the two merged rows.
+        assert_eq!(render.total_lines, 3);
     }
 
     #[test]
@@ -8659,21 +8883,18 @@ mod tests {
             render_reply_fixture(Some(original), reply, ConversationPresentation::Bubbles);
         let joined = rendered.join("\n");
 
+        // The quote is one row inside the reply's own bubble: a bar, the
+        // quoted person's name and the snippet.
+        let quote = rendered
+            .iter()
+            .position(|line| line.contains("▎Sorin: Facem 1-2 drumuri si aia e"))
+            .unwrap_or_else(|| panic!("quote row with name and snippet:\n{joined}"));
+        assert!(rendered[quote].contains('│'), "inside the bubble:\n{joined}");
         assert!(
-            rendered.iter().any(|line| line.contains("┌─ Sorin")),
-            "quote box top border should carry the sender name:\n{joined}"
+            rendered[quote + 1].contains("Loool :)"),
+            "the reply body follows the quote directly:\n{joined}"
         );
-        assert!(
-            rendered
-                .iter()
-                .any(|line| line.contains("Facem 1-2 drumuri si aia e")),
-            "quoted snippet should appear in the box:\n{joined}"
-        );
-        assert!(
-            rendered.iter().any(|line| line.contains('└')),
-            "quote box bottom border should close the box:\n{joined}"
-        );
-        assert!(joined.contains("Loool :)"), "reply body should render");
+        assert!(!joined.contains('┌') && !joined.contains('└'), "{joined}");
     }
 
     #[test]
@@ -8909,8 +9130,8 @@ mod tests {
             "unloaded reply should render a placeholder snippet:\n{joined}"
         );
         assert!(
-            rendered.iter().any(|line| line.contains("┌─ Reply")),
-            "unloaded reply should still render a titled box:\n{joined}"
+            rendered.iter().any(|line| line.contains("▎Reply: ")),
+            "unloaded reply should still render a quote row:\n{joined}"
         );
     }
 
@@ -8946,20 +9167,16 @@ mod tests {
             render_reply_fixture(Some(original), reply, ConversationPresentation::Bubbles);
         let joined = rendered.join("\n");
 
-        // The quote box occupies exactly three rows: top border, one snippet
-        // line (truncated with an ellipsis), and bottom border.
-        let top = rendered
+        // The quote is exactly one row, truncated with an ellipsis.
+        let quote_rows: Vec<&String> = rendered
             .iter()
-            .position(|line| line.contains("┌─ Sorin"))
-            .expect("titled quote border present");
-        let snippet_line = &rendered[top + 1];
+            .filter(|line| line.contains("▎Sorin: "))
+            .collect();
+        assert_eq!(quote_rows.len(), 1, "{joined}");
         assert!(
-            snippet_line.contains('…'),
-            "long snippet should be truncated with an ellipsis: {snippet_line}"
-        );
-        assert!(
-            rendered[top + 2].contains('└'),
-            "snippet must be a single line so the bottom border follows it:\n{joined}"
+            quote_rows[0].contains('…'),
+            "long snippet should be truncated with an ellipsis: {}",
+            quote_rows[0]
         );
     }
 
@@ -8994,8 +9211,8 @@ mod tests {
             render_reply_fixture(Some(original), reply, ConversationPresentation::Bubbles);
         let border = rendered
             .iter()
-            .find(|line| line.contains("┌─ "))
-            .expect("titled quote border present");
+            .find(|line| line.contains('▎'))
+            .expect("quote row present");
 
         assert!(
             border.contains('…'),
@@ -9729,6 +9946,191 @@ mod tests {
         )
     }
 
+    fn at(day: u32, hour: u32, minute: u32) -> Timestamp {
+        Local
+            .with_ymd_and_hms(2026, 6, day, hour, minute, 0)
+            .single()
+            .expect("valid local time")
+            .with_timezone(&Utc)
+    }
+
+    /// A conversation over two days: Alice twice, me twice, then Alice the
+    /// next morning.
+    fn two_day_conversation() -> Vec<Message> {
+        let account = arc_str("mock:local");
+        let chat_id = arc_str("mock:chat:alice");
+        let alice = || sender("alice", "Alice");
+        let me = || sender("me", "Me");
+        let mut messages = vec![
+            text_message("a1", &chat_id, &account, alice(), "Are you home?", 0, 0, false),
+            text_message("a2", &chat_id, &account, alice(), "I am nearby", 0, 0, false),
+            text_message("m1", &chat_id, &account, me(), "Yes", 0, 0, true),
+            text_message("m2", &chat_id, &account, me(), "Come over", 0, 0, true),
+            text_message("a3", &chat_id, &account, alice(), "Thanks for yesterday", 0, 0, false),
+        ];
+        for (message, (day, hour, minute)) in messages.iter_mut().zip([
+            (5, 18, 1),
+            (5, 18, 2),
+            (5, 18, 5),
+            (5, 18, 6),
+            (6, 9, 30),
+        ]) {
+            message.timestamp = at(day, hour, minute);
+        }
+        messages
+    }
+
+    /// One person's consecutive messages stack with nothing between them,
+    /// every bubble carries its time in its border, the user's own messages
+    /// have no sender row, and each day starts with a separator and a
+    /// fresh sender row.
+    #[test]
+    fn bubbles_stack_per_person_under_day_separators() {
+        let messages = two_day_conversation();
+        let mut cache = MediaPreviewCache::default();
+        let render = render_bubbles(&messages, 60, None, &mut cache);
+        let text: Vec<String> = rendered_lines(&render.lines)
+            .iter()
+            .map(|line| line.trim().to_owned())
+            .collect();
+        let expected = [
+            "Friday, 5 June",
+            "Alice",
+            "╭", "Are you home?", "18:01",
+            "╭", "I am nearby", "18:02",
+            "",
+            "╭", "Yes", "18:05",
+            "╭", "Come over", "18:06",
+            "",
+            "Saturday, 6 June",
+            "Alice",
+            "╭", "Thanks for yesterday", "09:30",
+            "",
+        ];
+        assert_eq!(text.len(), expected.len(), "{text:#?}");
+        for (line, want) in text.iter().zip(expected) {
+            if want.is_empty() {
+                assert!(line.is_empty(), "{text:#?}");
+            } else {
+                assert!(line.contains(want), "{want:?} in {line:?}\n{text:#?}");
+            }
+        }
+        // Separators span the pane; times sit in the bottom border.
+        assert!(text[0].starts_with("───") && text[0].ends_with("───"));
+        assert!(text[4].starts_with('╰') && text[4].ends_with("18:01 ╯"));
+        // A short bubble is widened to hold its footer, borders aligned.
+        let widths: Vec<usize> = text[9..12]
+            .iter()
+            .map(|line| UnicodeWidthStr::width(line.as_str()))
+            .collect();
+        assert_eq!(widths, vec![widths[0]; 3], "{text:#?}");
+        assert!(text.iter().all(|line| !line.contains("(me)")));
+        assert_eq!(render.total_lines, expected.len());
+
+        // Own bubbles are tinted; read incoming ones are not.
+        let border = |index: usize| render.lines[index].spans.iter().find(|span| span.content.contains('╭')).and_then(|span| span.style.fg);
+        assert_eq!(border(9), Some(Theme::default().outgoing));
+        assert_eq!(border(2), Some(Color::DarkGray));
+    }
+
+    /// The "New messages" divider takes one line above its message, after
+    /// the day separator, and the count pass agrees with the draw pass.
+    #[test]
+    fn unread_divider_sits_above_the_first_unread_message() {
+        let messages = two_day_conversation();
+        let metadata = LinkMetadataCache::default();
+        let mut media = MediaPreviewCache::default();
+        let mut layout = MessageLayoutCache::default();
+        let mut render = |layout: &mut MessageLayoutCache| {
+            build_message_lines_with_cache(
+                &messages,
+                60,
+                0,
+                1000,
+                None,
+                &HashSet::new(),
+                &HashMap::new(),
+                &mut media,
+                &metadata,
+                0,
+                layout,
+                Theme::default(),
+                ConversationPresentation::Bubbles,
+            )
+        };
+        let plain = render(&mut layout).total_lines;
+
+        layout.set_unread_anchor(Some(arc_str("a3")));
+        let with_divider = render(&mut layout);
+        let text = rendered_lines(&with_divider.lines);
+        assert_eq!(with_divider.total_lines, plain + 1);
+        assert_eq!(with_divider.lines.len(), with_divider.total_lines);
+        let divider = text
+            .iter()
+            .position(|line| line.contains("New messages"))
+            .expect("divider");
+        assert!(text[divider - 1].contains("Saturday, 6 June"), "{text:#?}");
+        assert!(text[divider + 1].contains("Alice"), "{text:#?}");
+        // Scrolling to the message lands on its separators, not below them.
+        assert_eq!(
+            cached_message_start_line(
+                &messages,
+                60,
+                &metadata,
+                0,
+                &mut layout,
+                ConversationPresentation::Bubbles,
+                "a3",
+            ),
+            Some(divider - 1)
+        );
+        // The message's own hit starts below the two timeline lines.
+        let hit = with_divider
+            .message_hits
+            .iter()
+            .find(|hit| hit.message_id.as_ref() == "a3")
+            .expect("hit");
+        assert_eq!(hit.start_line, divider + 1);
+
+        // Mid-run, the divider splits a stack without adding a sender row.
+        layout.set_unread_anchor(Some(arc_str("a2")));
+        let text = rendered_lines(&render(&mut layout).lines);
+        let divider = text
+            .iter()
+            .position(|line| line.contains("New messages"))
+            .expect("divider");
+        assert!(text[divider - 1].contains("18:01"), "{text:#?}");
+        assert!(text[divider + 1].contains('╭'), "{text:#?}");
+
+        layout.set_unread_anchor(None);
+        assert_eq!(render(&mut layout).total_lines, plain);
+    }
+
+    /// The Status feed is grouped by person, so it has no day separators
+    /// and its footers keep the date.
+    #[test]
+    fn status_feed_has_no_day_separators() {
+        let messages = two_day_conversation();
+        let mut cache = MediaPreviewCache::default();
+        let render = build_message_lines_with_presentation(
+            &messages,
+            60,
+            0,
+            1000,
+            None,
+            &HashSet::new(),
+            &HashMap::new(),
+            &mut cache,
+            &LinkMetadataCache::default(),
+            Theme::default(),
+            ConversationPresentation::StatusFeed { media_rows: 16 },
+        );
+        let text = rendered_lines(&render.lines).join("\n");
+        assert!(!text.contains("June ─"), "{text}");
+        assert!(text.contains("05 Jun 18:01"), "{text}");
+        assert_eq!(render.lines.len(), render.total_lines);
+    }
+
     /// Album tiles per rendered row, top to bottom.
     fn album_rows(hits: &[MediaHit]) -> Vec<usize> {
         let mut rows: Vec<(usize, usize)> = Vec::new();
@@ -9765,7 +10167,8 @@ mod tests {
         let render = render_bubbles(&messages, 100, None, &mut cache);
         let text = rendered_lines(&render.lines);
         assert!(text.join("\n").contains("loading image"));
-        assert_eq!(render.lines.len(), 1 + ALBUM_TILE_ROWS as usize + 2 + 1);
+        // Above those: the day separator.
+        assert_eq!(render.lines.len(), 1 + 1 + ALBUM_TILE_ROWS as usize + 2 + 1);
         assert_eq!(render.total_lines, render.lines.len());
         assert_eq!(render.media_preview_requests.len(), 3);
         for request in &render.media_preview_requests {
@@ -10062,8 +10465,9 @@ mod tests {
         assert_eq!(album_rows(&render.media_hits), vec![2, 2]);
         assert_eq!(render.lines.len(), render.total_lines);
 
-        // One sender row, and one status row carrying the last photo's time.
-        assert_eq!(text.iter().filter(|line| line.contains("(me)")).count(), 1);
+        // No sender row for the user's own photos, and one status row
+        // carrying the last photo's time.
+        assert_eq!(text.iter().filter(|line| line.contains("(me)")).count(), 0);
         let time = format_message_time(messages[3].timestamp);
         let status_rows: Vec<usize> = text
             .iter()
@@ -10139,9 +10543,10 @@ mod tests {
                 id,
             )
         };
-        // Rows of 3 + 2: the first row has the sender row above its tiles.
+        // Rows of 3 + 2: the first row has the day separator and the sender
+        // row above its tiles.
         let first_row = 0;
-        let second_row = 1 + ALBUM_TILE_ROWS as usize + 2;
+        let second_row = 2 + ALBUM_TILE_ROWS as usize + 2;
         assert_eq!(start("p0"), Some(first_row));
         assert_eq!(start("p2"), Some(first_row));
         assert_eq!(start("p3"), Some(second_row));

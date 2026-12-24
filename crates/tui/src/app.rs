@@ -126,6 +126,67 @@ const IMAGE_VIEWER_MAX_WIDTH: u16 = 96;
 /// reserved blank lines line up with the overlaid terminal image.
 const DETAILS_AVATAR_WIDTH: u16 = 12;
 const DETAILS_AVATAR_ROWS: u16 = 6;
+/// The Details gallery: the newest photos as cropped tiles, two to a row
+/// so each is large enough to make out.
+const DETAILS_GALLERY_COLUMNS: usize = 2;
+const DETAILS_GALLERY_TILES: usize = 4;
+const DETAILS_GALLERY_MAX_ROWS: u16 = 9;
+/// Newest links and files listed by name in the "Shared" section.
+const DETAILS_SHARED_ROWS: usize = 4;
+/// The "Shared" section is rebuilt on every draw, so it only looks at this
+/// many of the newest loaded messages.
+const DETAILS_SHARED_SCAN_LIMIT: usize = 400;
+
+/// Width and height in cells of one gallery tile in a pane `inner_width`
+/// cells wide, or `None` when the pane is too narrow for a row of tiles.
+/// A cell is about twice as tall as wide, so half as many rows as columns
+/// makes a square tile.
+fn details_gallery_tile_size(inner_width: u16) -> Option<(u16, u16)> {
+    let columns = DETAILS_GALLERY_COLUMNS as u16;
+    let width = (inner_width.saturating_sub(2 + (columns - 1)) / columns).min(24);
+    (width >= 6).then(|| (width, (width / 2).clamp(3, DETAILS_GALLERY_MAX_ROWS)))
+}
+
+/// Whether `path` is a picture the tile decoders read directly.
+fn is_gallery_image_file(path: &Path) -> bool {
+    path.extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| {
+            ["jpg", "jpeg", "png", "webp", "gif", "bmp"]
+                .iter()
+                .any(|known| extension.eq_ignore_ascii_case(known))
+        })
+}
+
+fn capitalized(text: &str) -> String {
+    let mut chars = text.chars();
+    chars.next().map_or_else(String::new, |first| {
+        first.to_uppercase().chain(chars).collect()
+    })
+}
+
+/// `today 11:58`, `yesterday 21:00`, or the date and time.
+fn relative_day_time(timestamp: Timestamp) -> String {
+    let local = timestamp.with_timezone(&chrono::Local);
+    let days = (chrono::Local::now().date_naive() - local.date_naive()).num_days();
+    match days {
+        0 => local.format("today %H:%M").to_string(),
+        1 => local.format("yesterday %H:%M").to_string(),
+        _ => message_list::format_message_time(timestamp),
+    }
+}
+
+/// A link as shown in a list: no scheme, no `www.`, no trailing slash.
+fn short_link_label(url: &str) -> String {
+    let rest = url
+        .strip_prefix("https://")
+        .or_else(|| url.strip_prefix("http://"))
+        .unwrap_or(url);
+    rest.strip_prefix("www.")
+        .unwrap_or(rest)
+        .trim_end_matches('/')
+        .to_owned()
+}
 const EMBEDDED_WHATSAPP_ICON_PNG: &[u8] = &[
     0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52,
     0x00, 0x00, 0x00, 0x46, 0x00, 0x00, 0x00, 0x46, 0x08, 0x03, 0x00, 0x00, 0x00, 0x46, 0xf0, 0x12,
@@ -312,6 +373,20 @@ struct AvatarPreviewKey {
 /// image once the chat-overview details paragraph has been rendered.
 /// `line_index` is the logical line (top row) of the member's reserved avatar
 /// block within the details paragraph.
+/// One photo of the Details gallery as laid out: where it sits in the
+/// overview (`line_index` in the paragraph, `column` from the pane's inner
+/// left edge), the file its thumbnail is made from, and the file a click
+/// opens.
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct DetailsGalleryTile {
+    line_index: usize,
+    column: u16,
+    width: u16,
+    rows: u16,
+    thumbnail: PathBuf,
+    open: PathBuf,
+}
+
 #[derive(Clone, Debug)]
 struct MemberAvatarOverlay {
     line_index: usize,
@@ -1024,13 +1099,6 @@ impl FilterScope {
         }
     }
 
-    fn status_label(self) -> &'static str {
-        match self {
-            Self::Chats => "chat",
-            Self::Messages => "message",
-            Self::Thread => "thread",
-        }
-    }
 }
 
 /// Independent filter query buffers, one per [`FilterScope`].
@@ -1140,7 +1208,9 @@ struct AppLayout {
 }
 
 impl AppLayout {
-    fn for_area(area: Rect, compose_height: u16, thread_open: bool) -> Self {
+    /// `details_pane` is the user's choice to show the Details pane; a
+    /// thread needs the pane and opens it regardless.
+    fn for_area(area: Rect, compose_height: u16, thread_open: bool, details_pane: bool) -> Self {
         if area.is_empty() {
             return Self::default();
         }
@@ -1154,8 +1224,12 @@ impl AppLayout {
         };
 
         match layout_mode(area) {
-            LayoutMode::Wide => Self::wide(body, status, compose_height, thread_open),
-            LayoutMode::Medium => Self::medium(body, status, compose_height),
+            LayoutMode::Wide if details_pane || thread_open => {
+                Self::wide(body, status, compose_height, thread_open)
+            }
+            // Without the Details pane a wide terminal lays out like a
+            // medium one: chat list and conversation.
+            LayoutMode::Wide | LayoutMode::Medium => Self::medium(body, status, compose_height),
             LayoutMode::Compact => Self::compact(body, status, compose_height),
         }
     }
@@ -2173,10 +2247,11 @@ enum SettingsItem {
     SuppressLowIntent,
     SendReadStatus,
     MemberActivity,
+    DetailsPane,
 }
 
 impl SettingsItem {
-    const ALL: [Self; 17] = [
+    const ALL: [Self; 18] = [
         Self::InboxStyle,
         Self::Theme,
         Self::ConversationStyle,
@@ -2194,6 +2269,7 @@ impl SettingsItem {
         Self::SuppressLowIntent,
         Self::SendReadStatus,
         Self::MemberActivity,
+        Self::DetailsPane,
     ];
 
     fn label(self) -> &'static str {
@@ -2215,6 +2291,7 @@ impl SettingsItem {
             Self::SuppressLowIntent => "Quiet low-intent",
             Self::SendReadStatus => "Sync read status",
             Self::MemberActivity => "Presence & activity",
+            Self::DetailsPane => "Details pane",
         }
     }
 
@@ -2264,6 +2341,9 @@ impl SettingsItem {
             Self::SendReadStatus => {
                 "Report chats you read here back to WhatsApp and Slack so the phone and native apps clear their unread badges too. Reads done in the native apps always sync here. ClickUp has no API for this."
             }
+            Self::DetailsPane => {
+                "Show the Details pane beside the conversation on wide terminals. Hide it (also Ctrl+P) to give messages the full width; opening a thread still brings it up."
+            }
             Self::MemberActivity => {
                 "Show online / last-seen presence and activity statistics (message shares, busiest hours) in the details pane and member profiles. Turn off for privacy, for example while screen-sharing."
             }
@@ -2297,6 +2377,7 @@ impl SettingsItem {
             Self::SuppressLowIntent => on_off(settings.suppress_low_intent_notifications),
             Self::SendReadStatus => on_off(settings.send_read_status),
             Self::MemberActivity => on_off(settings.show_member_activity),
+            Self::DetailsPane => on_off(settings.show_details_pane),
         }
     }
 
@@ -2310,6 +2391,7 @@ impl SettingsItem {
             Self::SuppressLowIntent => Some(settings.suppress_low_intent_notifications),
             Self::SendReadStatus => Some(settings.send_read_status),
             Self::MemberActivity => Some(settings.show_member_activity),
+            Self::DetailsPane => Some(settings.show_details_pane),
             Self::InboxStyle
             | Self::Theme
             | Self::ConversationStyle
@@ -2391,6 +2473,10 @@ impl SettingsItem {
             }
             Self::MemberActivity => {
                 settings.show_member_activity = !settings.show_member_activity;
+                false
+            }
+            Self::DetailsPane => {
+                settings.show_details_pane = !settings.show_details_pane;
                 false
             }
         }
@@ -2831,6 +2917,8 @@ pub struct AppState {
     thread_unread_other_by_chat: HashMap<ChatId, u32>,
     /// Details member list, profile popup, presence and activity stats.
     members_ui: MemberUiState,
+    /// Gallery photos drawn in the Details overview this frame, for clicks.
+    details_gallery: Vec<DetailsGalleryTile>,
 }
 
 impl Default for AppState {
@@ -2936,6 +3024,7 @@ impl Default for AppState {
             thread_unread_by_chat: HashMap::new(),
             thread_unread_other_by_chat: HashMap::new(),
             members_ui: MemberUiState::default(),
+            details_gallery: Vec::new(),
         };
         state.sync_compose_cache();
         state.sync_thread_compose_cache();
@@ -3216,6 +3305,10 @@ pub struct App {
     edit_send_tx: mpsc::UnboundedSender<EditSendResult>,
     edit_send_rx: mpsc::UnboundedReceiver<EditSendResult>,
     message_layout_cache: message_list::MessageLayoutCache,
+    /// Where the "New messages" divider sits in the open chat: above the
+    /// first message that was unread when the chat was opened. It stays
+    /// there while the chat is open, after the messages are marked read.
+    unread_divider: Option<(ProviderId, ChatId, MessageId)>,
     /// Monotonic counter identifying the current draw frame. Bumped once per
     /// [`Self::draw`] so the message layout cache can memoize its validity
     /// check across the multiple lookups performed within a single draw.
@@ -3441,6 +3534,7 @@ impl App {
             edit_send_tx,
             edit_send_rx,
             message_layout_cache: message_list::MessageLayoutCache::default(),
+            unread_divider: None,
             draw_frame_counter: 0,
             avatar_preview_cache: HashMap::new(),
             pending_avatar_previews: HashSet::new(),
@@ -5207,6 +5301,7 @@ impl App {
         // date before the frame opens: once it has, the layout cache assumes
         // the displayed messages no longer change.
         self.sync_status_view();
+        self.sync_unread_divider();
         // Open a draw frame so the message layout cache only hashes the whole
         // history once per draw instead of on every internal lookup.
         self.draw_frame_counter = self.draw_frame_counter.wrapping_add(1);
@@ -5223,6 +5318,7 @@ impl App {
             frame.area(),
             compose_height,
             self.state.thread_root.is_some(),
+            self.settings.show_details_pane,
         );
         self.state.layout_mode = layout.mode;
         self.state.pane_areas = self.visible_pane_areas(layout);
@@ -6056,7 +6152,8 @@ impl App {
         // inner width from the same layout used during draw so the soft-wrapped
         // row count here matches what `draw_compose` actually renders.
         let thread_open = self.state.thread_root.is_some();
-        let compose_rect = AppLayout::for_area(area, 3, thread_open).compose;
+        let compose_rect =
+            AppLayout::for_area(area, 3, thread_open, self.settings.show_details_pane).compose;
         let inner_width = compose_rect.width.saturating_sub(2).max(1) as usize;
         let wrapped_rows =
             compose_wrapped_row_count(self.state.compose.lines(), inner_width) as u16;
@@ -6553,8 +6650,10 @@ impl App {
     }
 
     fn draw_details(&mut self, frame: &mut Frame<'_>, area: ratatui::layout::Rect) {
-        // Member hit regions only exist while the chat overview is drawn.
+        // Member and gallery hit regions only exist while the chat overview
+        // is drawn.
         self.state.members_ui.hits.clear();
+        self.state.details_gallery.clear();
         if area.is_empty() {
             return;
         }
@@ -6583,7 +6682,17 @@ impl App {
         self.request_selected_contact_profile();
         self.request_selected_chat_stats();
         let inner_width = area.width.saturating_sub(2);
-        let (details, member_overlays, member_hits) = self.overview_detail_lines(inner_width);
+        // Thumbnails decode off the UI thread; the gallery shows
+        // placeholders until they are cached.
+        let gallery = self
+            .details_gallery_photos(inner_width)
+            .into_iter()
+            .map(|(key, _)| message_list::MediaPreviewRequest { key })
+            .collect();
+        self.queue_media_preview_fetches(gallery);
+        let (details, member_overlays, member_hits, gallery) =
+            self.overview_detail_layout(inner_width);
+        self.state.details_gallery = gallery;
         self.state.members_ui.hits = member_hits;
         // Needs this frame's hit regions to know which members are visible.
         self.request_visible_member_presence();
@@ -6605,6 +6714,7 @@ impl App {
             .scroll((self.state.details_scroll.min(u16::MAX as usize) as u16, 0));
         frame.render_widget(paragraph, area);
         self.render_member_hd_avatars(frame, area, &member_overlays);
+        self.render_details_gallery_hd(frame, area);
         self.draw_vertical_scrollbar(
             frame,
             area,
@@ -6612,6 +6722,75 @@ impl App {
             self.state.details_scroll,
             ScrollbarTarget::Details,
         );
+    }
+
+    /// With HD previews on, lays each gallery photo over its tile as a
+    /// terminal image cropped to the tile. Until an image is ready, and for
+    /// a tile cut by the pane's edge, the tile's blocks stay.
+    fn render_details_gallery_hd(&mut self, frame: &mut Frame<'_>, area: Rect) {
+        if self.settings.image_preview_mode != ImagePreviewMode::Hd
+            || !self.terminal_hd_images_supported()
+        {
+            return;
+        }
+        let inner = inner_area(area);
+        let scroll = self.state.details_scroll;
+        for tile in self.state.details_gallery.clone() {
+            let Some(relative) = tile.line_index.checked_sub(scroll) else {
+                continue;
+            };
+            if relative + tile.rows as usize > inner.height as usize
+                || tile.column + tile.width > inner.width
+            {
+                continue;
+            }
+            let tile_area = Rect::new(
+                inner.x + tile.column,
+                inner.y + relative as u16,
+                tile.width,
+                tile.rows,
+            );
+            if let Some(Ok(protocol)) = self.cached_inline_terminal_image_protocol(
+                &tile.thumbnail,
+                Size::new(tile.width, tile.rows),
+                true,
+            ) {
+                frame.render_widget(Clear, tile_area);
+                frame.render_widget(
+                    TerminalImage::new(&protocol).allow_clipping(true),
+                    tile_area,
+                );
+            }
+        }
+    }
+
+    /// The gallery photo under a screen position, if any.
+    fn details_gallery_tile_at(&self, column: u16, row: u16) -> Option<&DetailsGalleryTile> {
+        let inner = inner_area(self.state.pane_areas.details);
+        if !rect_contains(inner, column, row) {
+            return None;
+        }
+        let line = self.state.details_scroll + (row - inner.y) as usize;
+        let offset = column - inner.x;
+        self.state.details_gallery.iter().find(|tile| {
+            (tile.line_index..tile.line_index + tile.rows as usize).contains(&line)
+                && (tile.column..tile.column + tile.width).contains(&offset)
+        })
+    }
+
+    /// Opens the gallery photo under the pointer in the image viewer.
+    fn open_details_gallery_photo_at(&mut self, column: u16, row: u16) -> bool {
+        let Some(path) = self
+            .details_gallery_tile_at(column, row)
+            .map(|tile| tile.open.clone())
+        else {
+            return false;
+        };
+        self.state.action_menu = None;
+        self.state.reaction_picker = None;
+        self.state.status = format!("viewing image {}", path.display());
+        self.state.image_viewer = Some(ImageViewer { path });
+        true
     }
 
     /// Overlays member-list avatars as HD terminal images in the chat-overview
@@ -6668,123 +6847,381 @@ impl App {
         Vec<MemberAvatarOverlay>,
         Vec<DetailsMemberHit>,
     ) {
+        let (details, member_overlays, member_hits, _) = self.overview_detail_layout(inner_width);
+        (details, member_overlays, member_hits)
+    }
+
+    /// The overview's lines with everything positioned on them: member
+    /// avatars to overlay, member rows to click, and gallery photos.
+    fn overview_detail_layout(
+        &self,
+        inner_width: u16,
+    ) -> (
+        Vec<Line<'static>>,
+        Vec<MemberAvatarOverlay>,
+        Vec<DetailsMemberHit>,
+        Vec<DetailsGalleryTile>,
+    ) {
+        let mut gallery = Vec::new();
         let hd_avatars = self.settings.image_preview_mode == ImagePreviewMode::Hd
             && self.terminal_hd_images_supported();
         let mut member_overlays = Vec::new();
         let mut member_hits = Vec::new();
-        let selected_chat = self.state.selected_chat().cloned();
-        let selected_chat_name = selected_chat
-            .as_ref()
-            .map(|chat| chat.name.to_string())
-            .unwrap_or_else(|| "None".to_owned());
-        let filter = if self.state.active_filter().is_empty() {
-            "none".to_owned()
-        } else {
-            self.state.active_filter().to_owned()
+        let mut details = Vec::new();
+        let Some(chat) = self.state.selected_chat().cloned() else {
+            details.push(Line::from(Span::styled(
+                "No chat selected",
+                self.theme.muted(),
+            )));
+            return (details, member_overlays, member_hits, gallery);
         };
-        let mode = if self.state.filter_mode {
-            format!("filtering {}", self.state.filter_scope.status_label())
-        } else {
-            "normal".to_owned()
-        };
-        // For a selected chat, report only that chat's own account rather than a
-        // global summary of every connected account.
-        let account_line = match selected_chat.as_ref() {
-            Some(chat) => self
-                .state
-                .account_statuses
-                .get(&chat.account)
-                .map(AccountStatus::summary)
-                .unwrap_or_else(|| chat.account.to_string()),
-            None => self.state.account_status_summary(),
-        };
-        let mut details = vec![
-            Line::from(truncate_to_width(
-                &format!("Selected: {selected_chat_name}"),
-                inner_width as usize,
-            )),
-            Line::from(format!(
-                "Focus: {} · Mode: {mode}",
-                self.state.focus.label()
-            )),
-            Line::from(format!("Layout: {}", self.state.layout_mode.label())),
-            Line::from(truncate_to_width(
-                &format!("Account: {account_line}"),
-                inner_width as usize,
-            )),
-            Line::from(truncate_to_width(
-                &format!("Account filter: {}", self.account_filter_label()),
-                inner_width as usize,
-            )),
-            Line::from(format!("Filter: {filter}")),
-            Line::from(format!(
-                "Chats: {}/{} · Messages: {}",
-                self.state.visible_chat_indices.len(),
-                self.state.chats.len(),
-                self.state.messages.len()
-            )),
-            Line::from(format!(
-                "Message scroll: line {}",
-                self.state.message_scroll + 1
-            )),
-        ];
 
-        if let Some(chat) = selected_chat {
+        self.append_chat_header_lines(&mut details, &chat, inner_width, hd_avatars, &mut member_overlays);
+
+        let mut about = Vec::new();
+        self.append_chat_detail_lines(&mut about, &chat, inner_width);
+        if !about.is_empty() {
             details.push(Line::from(""));
-            details.push(Line::from(Span::styled("Chat", self.theme.pane_title())));
-            details.push(Line::from(format!(
-                "  Type: {}",
-                chat_kind_label(chat.kind)
-            )));
-            details.push(Line::from(format!(
-                "  Membership: {}",
-                chat_membership_label(chat.membership)
-            )));
-            if let Some(last_message_at) = chat.last_message_at {
-                details.push(Line::from(format!(
-                    "  Last activity: {}",
-                    message_list::format_message_datetime(last_message_at)
-                )));
+            details.push(Line::from(Span::styled("About", self.theme.pane_title())));
+            details.append(&mut about);
+        }
+        self.append_contact_profile_lines(&mut details, &chat, inner_width);
+        self.append_shared_lines(&mut details, inner_width, &mut gallery);
+        if chat_supports_member_listing(&chat) {
+            self.append_member_detail_lines(
+                &mut details,
+                &chat,
+                inner_width,
+                hd_avatars,
+                &mut member_overlays,
+                &mut member_hits,
+            );
+        }
+        self.append_activity_lines(&mut details, &chat, inner_width, &mut member_hits);
+        (details, member_overlays, member_hits, gallery)
+    }
+
+    /// The top of the overview: the chat's avatar beside its name, what kind
+    /// of chat it is and where, then its state and the keys that act on it.
+    fn append_chat_header_lines(
+        &self,
+        details: &mut Vec<Line<'static>>,
+        chat: &Chat,
+        inner_width: u16,
+        hd_avatars: bool,
+        overlays: &mut Vec<MemberAvatarOverlay>,
+    ) {
+        let avatar_width = chat_list::CHAT_AVATAR_WIDTH as usize;
+        let text_width = (inner_width as usize).saturating_sub(2 + avatar_width + 1).max(1);
+        let avatar_key = chat
+            .avatar
+            .as_deref()
+            .filter(|path| path.exists())
+            .map(|path| AvatarPreviewKey {
+                path: path.to_path_buf(),
+                width: chat_list::CHAT_AVATAR_WIDTH,
+                rows: chat_list::CHAT_AVATAR_ROWS,
+                source: AvatarPreviewSource::Avatar,
+            });
+        let placeholder = || {
+            member_avatar_placeholder_rows(
+                &Sender {
+                    platform_id: chat.id.clone(),
+                    display_name: chat.name.clone(),
+                    avatar: None,
+                },
+                self.theme,
+            )
+        };
+        let rows = match avatar_key {
+            Some(key) if hd_avatars => {
+                overlays.push(MemberAvatarOverlay {
+                    line_index: details.len(),
+                    key,
+                });
+                let blank = vec![Span::raw(" ".repeat(avatar_width))];
+                vec![blank.clone(), blank]
             }
-            self.append_chat_detail_lines(&mut details, &chat, inner_width);
-            if chat_supports_member_listing(&chat) {
-                self.append_member_detail_lines(
-                    &mut details,
-                    &chat,
-                    inner_width,
-                    hd_avatars,
-                    &mut member_overlays,
-                    &mut member_hits,
-                );
-            }
-            self.append_contact_profile_lines(&mut details, &chat, inner_width);
-            self.append_activity_lines(&mut details, &chat, inner_width, &mut member_hits);
+            Some(key) => match self.avatar_preview_cache.get(&key) {
+                Some(Ok(avatar)) => avatar.rows.clone(),
+                _ => placeholder(),
+            },
+            None => placeholder(),
+        };
+
+        let mut kind = vec![capitalized(chat_kind_label(chat.kind))];
+        kind.push(platform_label(&chat.platform).to_owned());
+        if let Some(count) = self
+            .state
+            .chat_details
+            .get(&(chat.account.clone(), chat.id.clone()))
+            .and_then(|detail| detail.member_count)
+        {
+            kind.push(format!("{count} members"));
         }
 
-        details.extend([
-            Line::from(""),
-            Line::from(Span::styled(
-                "Discoverable controls",
-                self.theme.pane_title(),
-            )),
-            Line::from("  Arrows: move/edit text"),
-            Line::from("  Click/tap: focus/open"),
-            Line::from("  Scroll/trackpad: browse"),
-            Line::from("  Click compose: type"),
-            Line::from("  Enter: send"),
-            Line::from("  Esc: back/close/clear"),
-            Line::from("  Ctrl+A: account filter"),
-            Line::from("  Ctrl+F: text filter"),
-            Line::from("  Ctrl+S: settings"),
-            Line::from("  Ctrl+X: image previews Matrix/HD"),
-            Line::from("  PageUp/PageDown: faster"),
-            Line::from("  Home/End: edges"),
-            Line::from("  Ctrl+Q or Ctrl+C: quit"),
-            Line::from("  Click member/avatar: profile/enlarge"),
-            Line::from("  Tab: member cursor · Enter/v: profile/avatar"),
-            Line::from("  o: sort members · /: find member"),
-        ]);
-        (details, member_overlays, member_hits)
+        let mut first = vec![Span::raw("  ")];
+        first.extend(rows.first().cloned().unwrap_or_default());
+        first.push(Span::raw(" "));
+        first.push(Span::styled(
+            truncate_to_width(&chat.name, text_width),
+            Style::default()
+                .fg(self.theme.foreground)
+                .add_modifier(Modifier::BOLD),
+        ));
+        details.push(Line::from(first));
+        let mut second = vec![Span::raw("  ")];
+        second.extend(rows.get(1).cloned().unwrap_or_default());
+        second.push(Span::raw(" "));
+        second.push(Span::styled(
+            truncate_to_width(&kind.join(" · "), text_width),
+            self.theme.muted(),
+        ));
+        details.push(Line::from(second));
+
+        // State worth knowing at a glance; nothing when all is ordinary.
+        let mut state = Vec::new();
+        if chat.unread_count > 0 {
+            state.push(format!("{} unread", chat.unread_count));
+        }
+        if chat.pinned {
+            state.push("Pinned".to_owned());
+        }
+        if chat.muted {
+            state.push("Muted".to_owned());
+        }
+        if chat.membership != ChatMembership::Joined {
+            state.push(chat_membership_label(chat.membership).to_owned());
+        }
+        if let Some(status) = self
+            .state
+            .account_statuses
+            .get(&chat.account)
+            .filter(|status| {
+                matches!(
+                    status.connection,
+                    AccountConnection::NeedsAuth
+                        | AccountConnection::Reconnecting
+                        | AccountConnection::Offline
+                )
+            })
+        {
+            state.push(status.summary());
+        }
+        let width = (inner_width as usize).saturating_sub(2).max(1);
+        details.push(Line::from(""));
+        if !state.is_empty() {
+            details.push(Line::from(Span::styled(
+                format!("  {}", truncate_to_width(&state.join(" · "), width)),
+                self.theme.unread(),
+            )));
+        }
+        if let Some(last_message_at) = chat.last_message_at {
+            details.push(Line::from(Span::styled(
+                format!("  Last message {}", relative_day_time(last_message_at)),
+                self.theme.muted(),
+            )));
+        }
+        let key = |label: &'static str| Span::styled(label, self.theme.status_key());
+        let hint = |label: &'static str| Span::styled(label, self.theme.muted());
+        details.push(Line::from(vec![
+            Span::raw("  "),
+            key("Ctrl+F"),
+            hint(" search  "),
+            key("Ctrl+P"),
+            hint(" hide"),
+        ]));
+    }
+
+    /// The newest loaded photos of the open chat that have a file on disk:
+    /// the cropped tile key for the gallery at `inner_width`, and the file a
+    /// click opens. Both use the downloaded photo when there is one: the
+    /// provider's embedded thumbnail is only a few dozen pixels across and
+    /// is the fallback.
+    fn details_gallery_photos(
+        &self,
+        inner_width: u16,
+    ) -> Vec<(message_list::MediaPreviewKey, PathBuf)> {
+        let Some((tile_width, tile_rows)) = details_gallery_tile_size(inner_width) else {
+            return Vec::new();
+        };
+        self.state
+            .messages
+            .iter()
+            .rev()
+            .take(DETAILS_SHARED_SCAN_LIMIT)
+            .filter_map(|message| {
+                let Content::Image(media) = &message.content else {
+                    return None;
+                };
+                let on_disk = |path: &Option<PathBuf>| {
+                    path.as_deref()
+                        .filter(|path| path.exists())
+                        .map(Path::to_path_buf)
+                };
+                let full = on_disk(&media.local_path);
+                let source = full
+                    .clone()
+                    .filter(|path| is_gallery_image_file(path))
+                    .or_else(|| on_disk(&media.thumbnail))
+                    .or_else(|| full.clone())?;
+                Some((source.clone(), full.unwrap_or(source)))
+            })
+            .take(DETAILS_GALLERY_TILES)
+            .map(|(thumbnail, open)| {
+                (
+                    message_list::MediaPreviewKey {
+                        path: thumbnail,
+                        width: tile_width,
+                        rows: tile_rows,
+                        cover: true,
+                    },
+                    open,
+                )
+            })
+            .collect()
+    }
+
+    /// Appends the "Shared" section: what the loaded part of the chat holds
+    /// (photos, videos, files, links), a gallery of the newest photos and
+    /// the newest links and files by name. Cache-only; thumbnails are queued
+    /// by `draw_details`. Bounded to the newest
+    /// [`DETAILS_SHARED_SCAN_LIMIT`] messages.
+    fn append_shared_lines(
+        &self,
+        details: &mut Vec<Line<'static>>,
+        inner_width: u16,
+        tiles_out: &mut Vec<DetailsGalleryTile>,
+    ) {
+        let (mut photos, mut videos, mut files, mut link_count) = (0usize, 0usize, 0usize, 0usize);
+        let mut links: Vec<String> = Vec::new();
+        let mut file_rows: Vec<(String, Option<u64>)> = Vec::new();
+        for message in self
+            .state
+            .messages
+            .iter()
+            .rev()
+            .take(DETAILS_SHARED_SCAN_LIMIT)
+        {
+            let link = match &message.content {
+                Content::Image(_) => {
+                    photos += 1;
+                    None
+                }
+                Content::Video(_) => {
+                    videos += 1;
+                    None
+                }
+                Content::File(media) => {
+                    files += 1;
+                    if file_rows.len() < DETAILS_SHARED_ROWS {
+                        file_rows.push((media.file_name.to_string(), media.size_bytes));
+                    }
+                    None
+                }
+                Content::Text(text) => message_list::first_link(text),
+                Content::LinkPreview(preview) => Some(preview.url.as_ref()),
+                _ => None,
+            };
+            if let Some(link) = link {
+                link_count += 1;
+                let short = short_link_label(link);
+                if links.len() < DETAILS_SHARED_ROWS && !links.contains(&short) {
+                    links.push(short);
+                }
+            }
+        }
+        if photos + videos + files + link_count == 0 {
+            return;
+        }
+
+        let width = (inner_width as usize).saturating_sub(2).max(1);
+        let counted = |count: usize, one: &str, many: &str| {
+            (count > 0).then(|| format!("{count} {}", if count == 1 { one } else { many }))
+        };
+        let summary = [
+            counted(photos, "photo", "photos"),
+            counted(videos, "video", "videos"),
+            counted(files, "file", "files"),
+            counted(link_count, "link", "links"),
+        ]
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>()
+        .join(" · ");
+        details.push(Line::from(""));
+        details.push(Line::from(Span::styled("Shared", self.theme.pane_title())));
+        details.push(Line::from(Span::styled(
+            format!("  {}", truncate_to_width(&summary, width)),
+            self.theme.muted(),
+        )));
+
+        // Tiles are drawn as blocks here. With HD previews on, `draw_details`
+        // lays the terminal image over each tile once it is ready.
+        let gallery = self.details_gallery_photos(inner_width);
+        for (row_index, row) in gallery.chunks(DETAILS_GALLERY_COLUMNS).enumerate() {
+            if row_index > 0 {
+                details.push(Line::from(""));
+            }
+            let tiles: Vec<Option<&Vec<Vec<Span<'static>>>>> = row
+                .iter()
+                .map(|(key, _)| match self.media_preview_cache.get(key) {
+                    Some(Ok(rows)) => Some(rows),
+                    _ => None,
+                })
+                .collect();
+            for (index, (key, open)) in row.iter().enumerate() {
+                tiles_out.push(DetailsGalleryTile {
+                    line_index: details.len(),
+                    column: 2 + index as u16 * (key.width + 1),
+                    width: key.width,
+                    rows: key.rows,
+                    thumbnail: key.path.clone(),
+                    open: open.clone(),
+                });
+            }
+            for line in 0..row.first().map_or(0, |(key, _)| key.rows as usize) {
+                let mut spans = vec![Span::raw("  ")];
+                for (index, ((key, _), tile)) in row.iter().zip(&tiles).enumerate() {
+                    if index > 0 {
+                        spans.push(Span::raw(" "));
+                    }
+                    match tile.and_then(|rows| rows.get(line)) {
+                        Some(cells) => spans.extend(cells.iter().cloned()),
+                        // Not decoded yet: a quiet block of the same size.
+                        None => spans.push(Span::styled(
+                            "░".repeat(key.width as usize),
+                            self.theme.muted(),
+                        )),
+                    }
+                }
+                details.push(Line::from(spans));
+            }
+        }
+
+        let list_width = width.saturating_sub(2).max(1);
+        if !links.is_empty() {
+            details.push(Line::from(Span::styled("  Links", self.theme.status_key())));
+            for link in links {
+                details.push(Line::from(format!(
+                    "  ↗ {}",
+                    truncate_to_width(&link, list_width)
+                )));
+            }
+        }
+        if !file_rows.is_empty() {
+            details.push(Line::from(Span::styled("  Files", self.theme.status_key())));
+            for (name, size) in file_rows {
+                let size = size.map(message_list::format_size).unwrap_or_default();
+                let name_width = list_width
+                    .saturating_sub(UnicodeWidthStr::width(size.as_str()) + 1)
+                    .max(1);
+                details.push(Line::from(vec![
+                    Span::raw(format!("  ▪ {}", truncate_to_width(&name, name_width))),
+                    Span::styled(format!(" {size}"), self.theme.muted()),
+                ]));
+            }
+        }
     }
 
     /// Appends the "Members" section to the chat-overview details: a count line
@@ -9212,6 +9649,7 @@ impl App {
             Line::from("  ?: open or close this help outside compose"),
             Line::from("  Ctrl+S: open settings"),
             Line::from("  Ctrl+X: toggle image previews Matrix/HD"),
+            Line::from("  Ctrl+P: show or hide the Details pane"),
             Line::from("  Ctrl+Q or Ctrl+C: quit"),
             Line::from("  Esc: close popup, cancel reply, or move back"),
             Line::from("  Left/Right: move between panes"),
@@ -11545,6 +11983,11 @@ impl App {
             return Ok(false);
         }
 
+        if is_ctrl_char(key, 'p') {
+            self.toggle_details_pane().await?;
+            return Ok(false);
+        }
+
         if self.state.account_switcher.is_some() {
             return self.handle_account_switcher_key(key).await;
         }
@@ -12342,6 +12785,27 @@ impl App {
         let scroll = overlay.scroll.min(metrics.max_scroll);
         let index = scroll.saturating_add(usize::from(row.saturating_sub(metrics.list.y)));
         (index < SettingsItem::ALL.len()).then_some(index)
+    }
+
+    /// Shows or hides the Details pane and remembers the choice.
+    async fn toggle_details_pane(&mut self) -> Result<()> {
+        self.settings.show_details_pane = !self.settings.show_details_pane;
+        if !self.settings.show_details_pane
+            && self.state.focus == FocusPane::Details
+            && self.state.thread_root.is_none()
+        {
+            self.state.focus = FocusPane::Messages;
+        }
+        self.clear_message_layout_cache();
+        self.store.save_app_settings(&self.settings).await?;
+        self.state.status = if self.settings.show_details_pane {
+            "Details pane shown".to_owned()
+        } else if layout_mode(self.state.frame_area) == LayoutMode::Wide {
+            "Details pane hidden · Ctrl+P brings it back".to_owned()
+        } else {
+            "Details pane hidden (it only shows on wider terminals)".to_owned()
+        };
+        Ok(())
     }
 
     async fn toggle_image_preview_mode(&mut self) -> Result<()> {
@@ -13490,7 +13954,9 @@ impl App {
                 false
             }
             FocusPane::Details => {
-                if self.handle_details_click(mouse.column, mouse.row) {
+                if self.open_details_gallery_photo_at(mouse.column, mouse.row)
+                    || self.handle_details_click(mouse.column, mouse.row)
+                {
                     return false;
                 }
                 self.state.status = "details focused".to_owned();
@@ -14775,6 +15241,9 @@ impl App {
                 .await?;
         }
         if sent > 0 {
+            // Having answered, nothing above is "new" any more.
+            self.unread_divider = None;
+            self.sync_unread_divider();
             // The caption went out with the first item; clear it either way.
             self.state.compose = new_compose_textarea();
             self.state.reply_to = None;
@@ -15239,6 +15708,26 @@ impl App {
             self.scroll_messages_to_bottom();
             return;
         };
+        // Mark the spot before measuring: the divider takes a line itself.
+        // Unread messages are the newest incoming ones by count, so only
+        // those after the user's own last message are really new to them.
+        let divider_id = {
+            let messages = self.message_source();
+            let after_own = messages
+                .iter()
+                .rposition(|message| message.is_from_me)
+                .map_or(0, |index| index + 1);
+            messages[after_own..]
+                .iter()
+                .find(|message| unread_ids.contains(&message.id))
+                .map(|message| message.id.clone())
+        };
+        if let (Some(divider_id), Some((account, chat_id))) =
+            (divider_id, self.selected_chat_key())
+        {
+            self.unread_divider = Some((account, chat_id, divider_id));
+            self.sync_unread_divider();
+        }
         match self.message_start_line(&first_unread_id) {
             Some(start) => {
                 let max_scroll = self.max_message_scroll();
@@ -15247,6 +15736,28 @@ impl App {
             }
             None => self.scroll_messages_to_bottom(),
         }
+    }
+
+    /// Hands the layout the divider of the chat on screen, and forgets a
+    /// divider that belongs to a chat the user has left. In-memory only.
+    fn sync_unread_divider(&mut self) {
+        let selected = self.selected_chat_key();
+        if self
+            .unread_divider
+            .as_ref()
+            .is_some_and(|(account, chat_id, _)| {
+                selected
+                    .as_ref()
+                    .is_none_or(|(a, c)| a != account || c != chat_id)
+            })
+        {
+            self.unread_divider = None;
+        }
+        self.message_layout_cache.set_unread_anchor(
+            self.unread_divider
+                .as_ref()
+                .map(|(_, _, message_id)| message_id.clone()),
+        );
     }
 
     async fn enter_filter_mode(&mut self) -> Result<bool> {
@@ -31036,11 +31547,201 @@ mod tests {
         Ok(())
     }
 
+    fn screen_rows(terminal: &Terminal<TestBackend>) -> Vec<String> {
+        let buffer = terminal.backend().buffer();
+        (0..buffer.area.height)
+            .map(|y| {
+                (0..buffer.area.width)
+                    .filter_map(|x| buffer.cell((x, y)).map(|cell| cell.symbol().to_owned()))
+                    .collect()
+            })
+            .collect()
+    }
+
+    /// Opening a chat with unread messages draws "New messages" above the
+    /// first of them; it stays while the chat is open, and goes once the
+    /// user leaves the chat.
+    #[tokio::test]
+    async fn opening_an_unread_chat_marks_where_new_messages_start() -> Result<()> {
+        let mut app = test_app().await?;
+        let mut terminal = Terminal::new(TestBackend::new(150, 46))?;
+        // The first chat is already selected; arrive at it from another.
+        open_chat_named(&mut app, "Book Club").await?;
+        let family = app
+            .state
+            .chats
+            .iter_mut()
+            .find(|chat| chat.name.as_ref() == "Family Weekend 🏡")
+            .expect("chat");
+        family.unread_count = 2;
+        open_chat_named(&mut app, "Family Weekend 🏡").await?;
+        // What the message loader does once the chat's messages are in;
+        // the mock provider's own sync has cleared the count by then.
+        app.state.chats[app.state.selected_chat].unread_count = 2;
+        app.scroll_messages_to_first_unread_or_bottom();
+        terminal.draw(|frame| app.draw(frame))?;
+
+        let (_, _, anchor) = app.unread_divider.clone().expect("divider set");
+        let anchor_index = app
+            .state
+            .messages
+            .iter()
+            .position(|message| message.id == anchor)
+            .expect("anchor is a loaded message");
+        // Two unread: the divider sits above the second message from the end.
+        assert_eq!(anchor_index + 2, app.state.messages.len());
+        let rows = screen_rows(&terminal);
+        assert_eq!(
+            rows.iter()
+                .filter(|row| row.contains("─ New messages ─"))
+                .count(),
+            1,
+            "{rows:#?}"
+        );
+
+        // Still there on the next frame, although the chat is now read.
+        terminal.draw(|frame| app.draw(frame))?;
+        assert!(app.unread_divider.is_some());
+
+        open_chat_named(&mut app, "Alice Chen").await?;
+        terminal.draw(|frame| app.draw(frame))?;
+        assert!(
+            app.unread_divider
+                .as_ref()
+                .is_none_or(|(_, _, id)| id != &anchor)
+        );
+        Ok(())
+    }
+
+    /// The Details overview leads with the chat, not with application
+    /// state: name, kind, what is new, then what was shared.
+    #[tokio::test]
+    async fn details_overview_leads_with_the_chat_and_what_it_shared() -> Result<()> {
+        let mut app = test_app().await?;
+        open_chat_named(&mut app, "Media Samples").await?;
+        app.state.selected_message_id = None;
+        let (lines, _, _) = app.overview_detail_lines(40);
+        let text: Vec<String> = lines.iter().map(line_text).collect();
+
+        assert!(text[0].contains("Media Samples"), "{text:#?}");
+        assert!(text[1].contains("Group · WhatsApp"), "{text:#?}");
+        assert!(text.iter().any(|line| line.contains("Last message ")));
+        let shared = text
+            .iter()
+            .position(|line| line == "Shared")
+            .unwrap_or_else(|| panic!("{text:#?}"));
+        assert!(text[shared + 1].contains("photo"), "{text:#?}");
+        assert!(text[shared + 1].contains("1 video"), "{text:#?}");
+        for gone in ["Selected:", "Focus:", "Layout:", "Message scroll", "Discoverable"] {
+            assert!(text.iter().all(|line| !line.contains(gone)), "{gone}");
+        }
+        // No line is wider than the pane.
+        assert!(
+            text.iter()
+                .all(|line| UnicodeWidthStr::width(line.as_str()) <= 40),
+            "{text:#?}"
+        );
+        // The count pass used for scrolling agrees with what is drawn.
+        app.state.pane_areas.details = Rect::new(0, 0, 42, 60);
+        assert_eq!(app.overview_details_line_count(), lines.len());
+        Ok(())
+    }
+
+    /// A gallery photo is a click target: it opens the full photo in the
+    /// image viewer, wherever the pane is scrolled to.
+    #[tokio::test]
+    async fn clicking_a_gallery_photo_opens_it() -> Result<()> {
+        let mut app = test_app().await?;
+        let mut terminal = Terminal::new(TestBackend::new(150, 46))?;
+        open_chat_named(&mut app, "Media Samples").await?;
+        app.state.selected_message_id = None;
+        terminal.draw(|frame| app.draw(frame))?;
+
+        let tile = app.state.details_gallery.first().cloned().expect("a tile");
+        assert!(tile.open.exists());
+        let inner = inner_area(app.state.pane_areas.details);
+        let click = |app: &App, tile: &DetailsGalleryTile, dx: u16, dy: u16| {
+            mouse(
+                MouseEventKind::Down(MouseButton::Left),
+                inner.x + tile.column + dx,
+                inner.y + (tile.line_index - app.state.details_scroll) as u16 + dy,
+            )
+        };
+
+        // Just left of the tile is not the photo.
+        let mut beside = click(&app, &tile, 0, 0);
+        beside.column -= 1;
+        app.handle_event(AppEvent::Mouse(beside)).await?;
+        assert!(app.state.image_viewer.is_none());
+
+        // Its last cell is.
+        let event = click(&app, &tile, tile.width - 1, tile.rows - 1);
+        app.handle_event(AppEvent::Mouse(event)).await?;
+        assert_eq!(
+            app.state.image_viewer.as_ref().map(|viewer| &viewer.path),
+            Some(&tile.open)
+        );
+
+        // Scrolled by one line, the same photo is one row higher.
+        app.state.image_viewer = None;
+        app.state.details_scroll = 1;
+        terminal.draw(|frame| app.draw(frame))?;
+        if app.state.details_scroll == 1 {
+            let event = click(&app, &tile, 0, 0);
+            app.handle_event(AppEvent::Mouse(event)).await?;
+            assert!(app.state.image_viewer.is_some());
+        }
+
+        // Leaving the overview drops the click targets.
+        app.state.image_viewer = None;
+        app.state.selected_message_id = app.state.messages.first().map(|m| m.id.clone());
+        terminal.draw(|frame| app.draw(frame))?;
+        assert!(app.state.details_gallery.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn short_link_label_drops_scheme_and_www() {
+        assert_eq!(short_link_label("https://www.example.com/a/"), "example.com/a");
+        assert_eq!(short_link_label("http://example.com"), "example.com");
+        assert_eq!(short_link_label("mailto:a@b.c"), "mailto:a@b.c");
+        assert_eq!(details_gallery_tile_size(38), Some((17, 8)));
+        assert_eq!(details_gallery_tile_size(10), None);
+        assert!(is_gallery_image_file(Path::new("/a/photo.JPG")));
+        assert!(!is_gallery_image_file(Path::new("/a/photo.enc")));
+    }
+
+    /// Ctrl+P hides the Details pane, gives its width to the conversation,
+    /// remembers the choice, and brings the pane back.
+    #[tokio::test]
+    async fn ctrl_p_hides_and_restores_the_details_pane() -> Result<()> {
+        let mut app = test_app().await?;
+        let mut terminal = Terminal::new(TestBackend::new(150, 40))?;
+        terminal.draw(|frame| app.draw(frame))?;
+        let wide_messages = app.state.pane_areas.messages.width;
+        assert!(app.state.pane_areas.details.width > 0);
+
+        app.state.focus = FocusPane::Details;
+        app.handle_event(AppEvent::Key(key(KeyCode::Char('p'), KeyModifiers::CONTROL)))
+            .await?;
+        terminal.draw(|frame| app.draw(frame))?;
+        assert_eq!(app.state.pane_areas.details, Rect::default());
+        assert!(app.state.pane_areas.messages.width > wide_messages);
+        assert_eq!(app.state.focus, FocusPane::Messages);
+        assert!(!app.store.app_settings().await?.show_details_pane);
+        assert!(screen_rows(&terminal).iter().all(|row| !row.contains("┌ Details")));
+
+        app.handle_event(AppEvent::Key(key(KeyCode::Char('p'), KeyModifiers::CONTROL)))
+            .await?;
+        terminal.draw(|frame| app.draw(frame))?;
+        assert_eq!(app.state.pane_areas.messages.width, wide_messages);
+        assert!(app.store.app_settings().await?.show_details_pane);
+        Ok(())
+    }
+
     #[tokio::test]
     async fn app_draws_three_pane_shell() -> Result<()> {
         let mut app = test_app().await?;
-        // Tall enough for the details panel to show the discoverable-controls
-        // footer below the group Members section asserted on by this test.
         let backend = TestBackend::new(110, 30);
         let mut terminal = Terminal::new(backend)?;
 
@@ -31056,14 +31757,16 @@ mod tests {
         assert!(content.contains("Messages - Family Weekend"));
         assert!(content.contains("Details"));
         assert!(content.contains("Compose - Family Weekend"));
-        assert!(content.contains("Arrows"));
+        // The Details pane is about the chat: its name, what it is, and the
+        // two keys that act on it. The key reference lives in the help (F1).
+        assert!(content.contains("Group · "));
         assert!(content.contains("Ctrl+F"));
-        assert!(content.contains("Click/tap"));
-        assert!(content.contains("Click compose"));
+        assert!(content.contains("Ctrl+P"));
+        assert!(!content.contains("Discoverable controls"));
+        assert!(!content.contains("Selected: "));
+        assert!(!content.contains("Message scroll"));
         assert!(!content.contains("Click image"));
         assert!(!content.contains("Ctrl+J"));
-        assert!(content.contains("Ctrl+A"));
-        assert!(content.contains("Scroll/trackpad"));
         assert!(!content.contains("INSERT MODE"));
         assert!(!content.contains("normal mode"));
         assert!(!content.contains("type Esc"));
@@ -31225,7 +31928,7 @@ mod tests {
 
         // The number of wrapped rows agrees with what draw renders for the same
         // inner width (mirrors compose_height's own derivation).
-        let compose_rect = AppLayout::for_area(area, 3, false).compose;
+        let compose_rect = AppLayout::for_area(area, 3, false, true).compose;
         let inner_width = compose_rect.width.saturating_sub(2).max(1) as usize;
         let wrapped_rows = compose_wrapped_row_count(app.state.compose.lines(), inner_width);
         assert!(wrapped_rows > 1);
@@ -31372,10 +32075,17 @@ mod tests {
             &app.link_metadata_cache,
             app.theme,
         );
+        // Own messages have no sender row; their bubbles sit on the right.
         assert!(render.lines.iter().any(|line| {
             line.alignment == Some(ratatui::layout::Alignment::Right)
-                && line_text(line).contains("Me")
+                && line_text(line).contains('╭')
         }));
+        assert!(
+            render
+                .lines
+                .iter()
+                .all(|line| !line_text(line).contains("(me)"))
+        );
         assert!(render.lines.iter().any(|line| {
             line.alignment == Some(ratatui::layout::Alignment::Left)
                 && line_text(line).contains("Designer")
@@ -33088,7 +33798,20 @@ mod tests {
                 .count()
         };
         assert!(built(TerminalImageResizeMode::Scale) >= 1);
-        assert_eq!(built(TerminalImageResizeMode::Cover), 2);
+        // The Details gallery shows the newest of the same photos as HD
+        // tiles of its own size.
+        let covers = |album: bool| {
+            app.image_protocol_cache
+                .iter()
+                .filter(|(key, result)| {
+                    key.resize_mode == TerminalImageResizeMode::Cover
+                        && (key.width == 20) == album
+                        && result.is_ok()
+                })
+                .count()
+        };
+        assert_eq!(covers(true), 2);
+        assert!(covers(false) >= 2, "gallery tiles were built in HD too");
         Ok(())
     }
 
