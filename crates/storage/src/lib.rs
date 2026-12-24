@@ -348,6 +348,18 @@ impl<'de> Deserialize<'de> for AppSettings {
     }
 }
 
+/// Filter for [`Store::find_messages`]. Every set field narrows the result.
+#[derive(Clone, Debug, Default)]
+pub struct MessageSearch {
+    /// Substring of the message text or media caption (case-insensitive for
+    /// ASCII).
+    pub text: Option<String>,
+    pub chat: Option<(ProviderId, ChatId)>,
+    pub mentions_only: bool,
+    pub since: Option<Timestamp>,
+    pub limit: usize,
+}
+
 #[derive(Clone)]
 pub struct Store {
     conn: Arc<Mutex<Connection>>,
@@ -384,9 +396,31 @@ impl Store {
     }
 
     pub async fn open_default() -> Result<Self> {
+        Self::open(&Self::default_path()?).await
+    }
+
+    /// Where the database lives when no path is given.
+    pub fn default_path() -> Result<PathBuf> {
         let dirs = ProjectDirs::from("", "", "chat-cli")
             .ok_or_else(|| anyhow!("could not determine project data directory"))?;
-        Self::open(&dirs.data_dir().join("chat-cli.db")).await
+        Ok(dirs.data_dir().join("chat-cli.db"))
+    }
+
+    /// Opens an existing database strictly for reading: nothing is created,
+    /// migrated or rewritten, so it is safe next to a running chat-cli that
+    /// owns the file. Write methods fail on a store opened this way.
+    pub async fn open_read_only(path: &Path) -> Result<Self> {
+        let conn = Connection::open_with_flags(
+            path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .with_context(|| format!("opening database {} read-only", path.display()))?;
+        // The owner may be mid-write; wait briefly instead of failing.
+        conn.busy_timeout(std::time::Duration::from_secs(3))
+            .context("setting database busy timeout")?;
+        Ok(Self {
+            conn: Arc::new(Mutex::new(conn)),
+        })
     }
 
     pub async fn upsert_account(&self, account: &Account, config: &str) -> Result<()> {
@@ -1138,6 +1172,80 @@ impl Store {
             hydrate_reactions_and_receipts(&conn, msg)?;
         }
         Ok(messages)
+    }
+
+    /// Messages matching `search`, newest first, across every account. Read
+    /// only and light: reactions and receipts are not loaded.
+    pub async fn find_messages(&self, search: &MessageSearch) -> Result<Vec<Message>> {
+        let conn = self.conn.lock().await;
+        let mut clauses: Vec<&str> = Vec::new();
+        let mut values: Vec<Box<dyn ToSql>> = Vec::new();
+        if let Some(text) = search.text.as_deref().filter(|text| !text.is_empty()) {
+            let escaped = text
+                .replace('\\', "\\\\")
+                .replace('%', "\\%")
+                .replace('_', "\\_");
+            values.push(Box::new(format!("%{escaped}%")));
+            clauses
+                .push("(content_text LIKE ? ESCAPE '\\' OR content_caption LIKE ?1 ESCAPE '\\')");
+        }
+        if let Some((account_id, chat_id)) = &search.chat {
+            values.push(Box::new(account_id.to_string()));
+            values.push(Box::new(chat_id.to_string()));
+            clauses.push("account_id = ? AND chat_id = ?");
+        }
+        if search.mentions_only {
+            clauses.push("mentions_me = 1");
+        }
+        if let Some(since) = search.since {
+            values.push(Box::new(since.timestamp_millis()));
+            clauses.push("timestamp >= ?");
+        }
+        values.push(Box::new(usize_to_i64(search.limit)?));
+        let filter = if clauses.is_empty() {
+            String::new()
+        } else {
+            format!("WHERE {}", clauses.join(" AND "))
+        };
+        let mut stmt = conn.prepare(&format!(
+            "SELECT id, chat_id, account_id, sender_id, sender_name, sender_avatar, timestamp, edited_at,
+                    content_type, content_text, content_caption, media_id, media_filename, media_mime,
+                    media_size, media_local, media_thumbnail, reply_to_id, thread_id, is_from_me, platform_json, mentions_me, reply_preview_json
+             FROM messages {filter} ORDER BY timestamp DESC LIMIT ?"
+        ))?;
+        let messages = stmt
+            .query_map(
+                params_from_iter(values.iter().map(|value| value.as_ref())),
+                message_from_row,
+            )?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(messages)
+    }
+
+    /// How many unread messages mention the user, per chat. Only chats with
+    /// a known read watermark are counted.
+    pub async fn unread_mention_counts(&self) -> Result<HashMap<(ProviderId, ChatId), u32>> {
+        let conn = self.conn.lock().await;
+        let mut stmt = conn.prepare(
+            "SELECT m.account_id, m.chat_id, COUNT(*)
+             FROM messages m
+             JOIN chats c ON c.id = m.chat_id AND c.account_id = m.account_id
+             WHERE m.mentions_me = 1 AND m.is_from_me = 0 AND c.unread_count > 0
+               AND c.last_read_at IS NOT NULL AND m.timestamp > c.last_read_at
+             GROUP BY m.account_id, m.chat_id",
+        )?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok((
+                    (
+                        arc_str(row.get::<_, String>(0)?),
+                        arc_str(row.get::<_, String>(1)?),
+                    ),
+                    row.get::<_, u32>(2)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<HashMap<_, _>>>()?;
+        Ok(rows)
     }
 
     /// Return all messages belonging to a single thread (root + replies),

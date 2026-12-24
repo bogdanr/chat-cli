@@ -13,4 +13,8 @@ anyhow.workspace = true
 chat-core = { package = "core", path = "../core" }
 chrono.workspace = true
 serde_json = "1"
+storage = { path = "../storage" }
 tokio.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

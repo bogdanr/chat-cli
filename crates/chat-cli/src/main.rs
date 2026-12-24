@@ -137,13 +137,19 @@ enum Command {
         #[command(subcommand)]
         action: NotificationCommand,
     },
-    /// Serve the connected Slack workspaces to AI agents over MCP (stdio).
+    /// Serve your chats to AI agents over MCP (stdio).
     ///
-    /// Reuses the accounts already signed in to chat-cli. It never starts
-    /// realtime delivery, so it can run alongside the TUI.
+    /// Answers from chat-cli's local database, opened read-only: no network
+    /// calls, no platform connection, nothing is ever marked as read. Keep
+    /// chat-cli running to keep the data current.
     Mcp {
-        /// Expose only read tools; never send messages.
+        /// Also offer a tool that sends messages as you (Slack only). The
+        /// workspace is connected on the first send, not before.
         #[arg(long)]
+        allow_send: bool,
+        /// Accepted for compatibility; reading is all the server does
+        /// unless --allow-send is given.
+        #[arg(long, hide = true)]
         read_only: bool,
     },
 }
@@ -186,14 +192,16 @@ async fn async_main() -> Result<()> {
         cleanup_databases(&cleanup_paths)?;
     }
 
+    // Before the regular open below, which migrates the database: the MCP
+    // server must never write to a file a running chat-cli owns.
+    if let Some(Command::Mcp { allow_send, .. }) = &args.command {
+        return run_mcp_server(&args, *allow_send).await;
+    }
+
     let store = match args.db.as_deref() {
         Some(path) => Store::open(path).await?,
         None => Store::open_default().await?,
     };
-
-    if let Some(Command::Mcp { read_only }) = &args.command {
-        return run_mcp_server(&args, &store, *read_only).await;
-    }
 
     if let Some(command) = &args.command {
         handle_command(command, &store).await?;
@@ -267,69 +275,151 @@ async fn handle_command(command: &Command, store: &Store) -> Result<()> {
     }
 }
 
-/// Run the MCP server over stdio for every Slack workspace chat-cli knows.
+/// Run the MCP server over stdio on chat-cli's database, opened read-only.
 ///
-/// stdout carries the protocol, so diagnostics go to stderr only. Stored
-/// accounts are read but never migrated or rewritten: the TUI may be running
-/// against the same database.
-async fn run_mcp_server(args: &Args, store: &Store, read_only: bool) -> Result<()> {
-    let persisted_accounts = store.get_account_configs().await?;
-    let mut providers: Vec<Arc<SlackProvider>> = Vec::new();
-    for options in slack_provider_options(args, &persisted_accounts, false)? {
-        if !options.has_configured_credentials() {
-            continue;
-        }
-        let provider = SlackProvider::with_options(options)?;
-        provider.disable_background_sync();
-        providers.push(Arc::new(provider));
-    }
-    if providers.is_empty() {
-        eprintln!(
-            "chat-cli mcp: no signed-in Slack workspaces found; connect one in chat-cli first"
+/// stdout carries the protocol, so diagnostics go to stderr only.
+async fn run_mcp_server(args: &Args, allow_send: bool) -> Result<()> {
+    let path = match args.db.clone() {
+        Some(path) => path,
+        None => Store::default_path()?,
+    };
+    if !path.exists() {
+        bail!(
+            "no chat-cli database at {}; run chat-cli and sign in first",
+            path.display()
         );
     }
+    let store = Store::open_read_only(&path).await?;
 
-    let mut connecting = tokio::task::JoinSet::new();
-    for provider in &providers {
-        let provider = Arc::clone(provider);
-        connecting.spawn(async move {
-            let result = provider.connect().await;
-            (provider, result)
-        });
-    }
-    while let Some(joined) = connecting.join_next().await {
-        let (provider, result) = joined.context("joining Slack connect task")?;
-        match result {
-            // Warm the chat list so direct-message names are resolved by the
-            // time an agent first lists chats.
-            Ok(()) if provider.is_connected() => {
-                tokio::spawn(async move {
-                    let _ = provider.chats().await;
-                });
-            }
-            Ok(()) => eprintln!(
-                "chat-cli mcp: {} needs signing in again in chat-cli",
-                provider.account_info().display_name
-            ),
-            Err(error) => eprintln!(
-                "chat-cli mcp: could not connect {}: {error:#}",
-                provider.account_info().display_name
-            ),
+    let sender = if allow_send {
+        let persisted_accounts = store.get_account_configs().await?;
+        let options = slack_provider_options(args, &persisted_accounts, false)?
+            .into_iter()
+            .filter(SlackProviderOptions::has_configured_credentials)
+            .collect::<Vec<_>>();
+        if options.is_empty() {
+            eprintln!("chat-cli mcp: --allow-send needs a signed-in Slack workspace; none found");
         }
-    }
+        Some(Arc::new(McpSlackSender {
+            options,
+            providers: tokio::sync::OnceCell::new(),
+        }) as Arc<dyn mcp::MessageSender>)
+    } else {
+        None
+    };
 
-    let providers = providers
-        .into_iter()
-        .map(|provider| provider as Arc<dyn Provider>)
-        .collect();
     let server = mcp::McpServer::new(
-        providers,
+        store,
+        sender,
         mcp::ServerOptions {
-            read_only,
+            database_path: Some(path),
             ..mcp::ServerOptions::default()
         },
     );
     Arc::new(server).serve_stdio().await
+}
+
+/// Sends for the MCP server through the signed-in Slack workspaces. Nothing
+/// is connected until the first send, and realtime delivery is never
+/// started: a second Socket Mode connection would split events with a
+/// running chat-cli.
+struct McpSlackSender {
+    options: Vec<SlackProviderOptions>,
+    providers: tokio::sync::OnceCell<Vec<Arc<SlackProvider>>>,
+}
+
+impl McpSlackSender {
+    async fn providers(&self) -> &[Arc<SlackProvider>] {
+        self.providers
+            .get_or_init(|| async {
+                let mut providers = Vec::new();
+                for options in self.options.clone() {
+                    let provider = match SlackProvider::with_options(options) {
+                        Ok(provider) => Arc::new(provider),
+                        Err(error) => {
+                            eprintln!("chat-cli mcp: skipping a Slack workspace: {error:#}");
+                            continue;
+                        }
+                    };
+                    provider.disable_background_sync();
+                    if let Err(error) = provider.connect().await {
+                        eprintln!(
+                            "chat-cli mcp: could not connect {}: {error:#}",
+                            provider.account_info().display_name
+                        );
+                    }
+                    providers.push(provider);
+                }
+                providers
+            })
+            .await
+    }
+}
+
+impl mcp::MessageSender for McpSlackSender {
+    fn send<'a>(
+        &'a self,
+        chat: &'a chat_core::Chat,
+        text: &'a str,
+        thread_id: Option<&'a str>,
+    ) -> mcp::SendFuture<'a> {
+        Box::pin(async move {
+            if text.trim().is_empty() {
+                bail!("text cannot be empty");
+            }
+            if chat.platform != chat_core::Platform::Slack {
+                bail!("sending is only available for Slack chats");
+            }
+            let providers = self.providers().await;
+            let provider = providers
+                .iter()
+                .find(|provider| provider.id() == &chat.account)
+                .ok_or_else(|| {
+                    anyhow::anyhow!("the Slack workspace of this chat is not signed in")
+                })?;
+            if !provider.is_connected() {
+                bail!("the Slack workspace is not connected; open chat-cli to sign in again");
+            }
+            // Slack needs only the root `ts` (the message id) to reply in a
+            // thread, so a stand-in root message is enough.
+            let thread_root = thread_id.map(|thread_id| chat_core::Message {
+                id: Arc::from(thread_id),
+                chat_id: chat.id.clone(),
+                account: chat.account.clone(),
+                sender: chat_core::Sender {
+                    platform_id: Arc::from(""),
+                    display_name: Arc::from(""),
+                    avatar: None,
+                },
+                timestamp: Utc::now(),
+                edited_at: None,
+                content: chat_core::Content::Text(Arc::from("")),
+                reply_to: None,
+                reply_preview: None,
+                thread_id: None,
+                reactions: Vec::new(),
+                receipts: Vec::new(),
+                is_from_me: false,
+                mentions_me: false,
+                platform_data: chat_core::PlatformData {
+                    slack: Some(chat_core::SlackData {
+                        ts: Arc::from(thread_id),
+                        thread_ts: None,
+                        channel: chat.id.clone(),
+                    }),
+                    ..chat_core::PlatformData::default()
+                },
+            });
+            let message_id = provider
+                .send(
+                    &chat.id,
+                    chat_core::OutboundContent::new(chat_core::Content::Text(Arc::from(text))),
+                    thread_root.as_ref(),
+                )
+                .await?;
+            Ok(message_id.to_string())
+        })
+    }
 }
 
 async fn handle_notification_command(action: &NotificationCommand, store: &Store) -> Result<()> {
