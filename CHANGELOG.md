@@ -2,7 +2,7 @@
 
 What changed for people who use chat-cli. Newest first.
 
-## Unreleased
+## 0.8.0 - 2026-12-24
 
 ### Added
 
