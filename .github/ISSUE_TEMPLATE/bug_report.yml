@@ -1,0 +1,43 @@
+name: Something is broken
+description: Report a bug
+labels: [bug]
+body:
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened?
+      description: What you did, what you expected, and what you saw. A screenshot helps; hide names and messages you do not want to share.
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Version
+      description: The output of `chat-cli --version`
+    validations:
+      required: true
+  - type: input
+    id: system
+    attributes:
+      label: System and terminal
+      placeholder: Ubuntu 24.04, kitty 0.38
+    validations:
+      required: true
+  - type: dropdown
+    id: service
+    attributes:
+      label: Service
+      multiple: true
+      options: [WhatsApp, Slack, ClickUp, All or none in particular]
+  - type: checkboxes
+    id: demo
+    attributes:
+      label: Demo
+      options:
+        - label: It also happens in `chat-cli demo`
+  - type: textarea
+    id: log
+    attributes:
+      label: Log
+      description: Optional. Run with `--log-file chat-cli.log` and paste the relevant lines. Check them first; they can contain names and message details.
+      render: text
