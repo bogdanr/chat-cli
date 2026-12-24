@@ -1,6 +1,6 @@
 # chat-cli
 
-Your chats, in the terminal — a fast, keyboard-first TUI inbox for WhatsApp and Slack.
+Your chats, in the terminal — WhatsApp, Slack and ClickUp in one terminal inbox.
 
 Install the prebuilt binary with [`cargo-binstall`](https://github.com/cargo-bins/cargo-binstall):
 

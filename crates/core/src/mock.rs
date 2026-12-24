@@ -785,7 +785,7 @@ fn mock_messages(account: &ProviderId, now: Timestamp) -> Vec<Message> {
                 sender_id: "alice",
                 sender_name: "Alice Chen",
                 timestamp: now - Duration::minutes(12),
-                text: "The mock provider is online with real-looking data now 🎉",
+                text: "The new build is up, and photos look great in the terminal 🎉",
                 is_from_me: false,
                 reactions: vec![reaction("🎉", &["me"])],
                 receipts: Vec::new(),

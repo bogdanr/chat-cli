@@ -101,7 +101,7 @@ struct Args {
     #[arg(
         long,
         env = "CHAT_CLI_WHATSAPP_DB",
-        default_value = "chat-cli-whatsapp.db"
+        default_value_os_t = default_whatsapp_db()
     )]
     whatsapp_db: PathBuf,
 
@@ -132,6 +132,8 @@ struct Args {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Try chat-cli with sample chats. Nothing is connected or kept.
+    Demo,
     /// Control notification pause state without launching the TUI.
     Notifications {
         #[command(subcommand)]
@@ -187,6 +189,10 @@ fn main() -> Result<()> {
 async fn async_main() -> Result<()> {
     let args = Args::parse();
     configure_diagnostic_log(&args);
+    // Before anything looks at the user's own database.
+    if matches!(args.command, Some(Command::Demo)) {
+        return run_demo().await;
+    }
     let cleanup_paths = cleanup_paths(&args);
     if args.test_cleanup {
         cleanup_databases(&cleanup_paths)?;
@@ -196,6 +202,10 @@ async fn async_main() -> Result<()> {
     // server must never write to a file a running chat-cli owns.
     if let Some(Command::Mcp { allow_send, .. }) = &args.command {
         return run_mcp_server(&args, *allow_send).await;
+    }
+
+    if let Some(dir) = args.whatsapp_db.parent() {
+        fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
     }
 
     let store = match args.db.as_deref() {
@@ -271,8 +281,45 @@ fn configure_diagnostic_log(args: &Args) {
 async fn handle_command(command: &Command, store: &Store) -> Result<()> {
     match command {
         Command::Notifications { action } => handle_notification_command(action, store).await,
-        Command::Mcp { .. } => bail!("the mcp command is handled before other commands"),
+        Command::Demo | Command::Mcp { .. } => {
+            bail!("this command is handled before the database is opened")
+        }
     }
+}
+
+/// Run the TUI on sample chats, in a database that is deleted on exit. The
+/// user's own accounts, chats and settings are neither read nor changed.
+async fn run_demo() -> Result<()> {
+    let dir = tempfile::Builder::new()
+        .prefix("chat-cli-demo-")
+        .tempdir()
+        .context("creating a temporary folder for the demo")?;
+    let store = Store::open(&dir.path().join("demo.db")).await?;
+    // Real photos where the terminal can show them, blocks where it cannot.
+    let mut settings = store.app_settings().await?;
+    settings.image_preview_mode = storage::ImagePreviewMode::Hd;
+    store.save_app_settings(&settings).await?;
+    let providers: Vec<ProviderBox> = vec![Arc::new(MockProvider::new())];
+    let no_accounts: AccountProviderFactory =
+        Arc::new(|_| bail!("this is the demo. Quit with Ctrl+Q and run `chat-cli` to connect"));
+    run_with_factory(Arc::new(store), providers, Some(no_accounts)).await
+}
+
+const WHATSAPP_DB_FILE: &str = "chat-cli-whatsapp.db";
+
+/// Where the WhatsApp session lives when no path is given: next to chat-cli's
+/// own database, so the pairing is found from any working directory. Older
+/// versions kept it in the working directory; such a file is still used.
+fn default_whatsapp_db() -> PathBuf {
+    let legacy = PathBuf::from(WHATSAPP_DB_FILE);
+    if legacy.exists() {
+        return legacy;
+    }
+    shared_whatsapp_db().unwrap_or(legacy)
+}
+
+fn shared_whatsapp_db() -> Option<PathBuf> {
+    Some(Store::default_path().ok()?.with_file_name(WHATSAPP_DB_FILE))
 }
 
 /// Run the MCP server over stdio on chat-cli's database, opened read-only.
@@ -902,7 +949,10 @@ fn cleanup_paths(args: &Args) -> Vec<PathBuf> {
     if let Some(path) = &args.db {
         paths.push(path.clone());
     }
-    if args.whatsapp || !provider_flags_specified(args) {
+    // The shared default holds the user's real pairing, never a test database.
+    if (args.whatsapp || !provider_flags_specified(args))
+        && Some(&args.whatsapp_db) != shared_whatsapp_db().as_ref()
+    {
         paths.push(args.whatsapp_db.clone());
     }
     paths
@@ -1405,6 +1455,28 @@ bot_token = "xoxb-ops"
             cleanup_paths(&args),
             vec![PathBuf::from("/tmp/chat-cli-whatsapp-cleanup.db")]
         );
+    }
+
+    #[test]
+    fn whatsapp_db_defaults_next_to_the_app_database_and_is_never_cleaned_up() -> Result<()> {
+        // Tests run in the crate folder, which holds no database of its own.
+        let path = default_whatsapp_db();
+        assert!(path.is_absolute());
+        assert_eq!(path.parent(), Store::default_path()?.parent());
+
+        let args = Args {
+            whatsapp_db: path,
+            test_cleanup: true,
+            ..base_args()
+        };
+        assert!(cleanup_paths(&args).is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn demo_is_a_command() {
+        let args = Args::parse_from(["chat-cli", "demo"]);
+        assert!(matches!(args.command, Some(Command::Demo)));
     }
 
     #[test]
