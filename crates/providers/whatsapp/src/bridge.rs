@@ -14,6 +14,9 @@ pub struct ReplyTarget {
     pub id: String,
     pub participant: String,
     pub quoted_text: String,
+    /// The chat the quoted message lives in when it is not the chat being
+    /// sent to (a private reply to a Status update); empty otherwise.
+    pub remote_jid: String,
 }
 
 type MessageCallback = unsafe extern "C" fn(message: *const c_char, user_data: *mut c_void);
@@ -34,6 +37,7 @@ unsafe extern "C" {
         reply_participant: *const c_char,
         reply_text: *const c_char,
         mentioned_jids: *const c_char,
+        reply_remote: *const c_char,
     ) -> *mut c_char;
     fn C_RequestHistory(
         client_id: u64,
@@ -54,6 +58,7 @@ unsafe extern "C" {
         reply_id: *const c_char,
         reply_participant: *const c_char,
         reply_text: *const c_char,
+        reply_remote: *const c_char,
     ) -> *mut c_char;
     fn C_EditMessage(
         client_id: u64,
@@ -145,6 +150,7 @@ pub fn send_text(
     let reply_participant =
         CString::new(reply.map(|r| r.participant.as_str()).unwrap_or_default())?;
     let reply_text = CString::new(reply.map(|r| r.quoted_text.as_str()).unwrap_or_default())?;
+    let reply_remote = CString::new(reply.map(|r| r.remote_jid.as_str()).unwrap_or_default())?;
     // JIDs never contain commas, so a comma-separated list is unambiguous. An
     // empty list preserves the previous no-mention behavior.
     let mentioned_jids = CString::new(mentioned_jids.join(","))?;
@@ -157,6 +163,7 @@ pub fn send_text(
             reply_participant.as_ptr(),
             reply_text.as_ptr(),
             mentioned_jids.as_ptr(),
+            reply_remote.as_ptr(),
         )
     };
     take_c_string(response)
@@ -233,6 +240,7 @@ pub fn send_media(
     let reply_participant =
         CString::new(reply.map(|r| r.participant.as_str()).unwrap_or_default())?;
     let reply_text = CString::new(reply.map(|r| r.quoted_text.as_str()).unwrap_or_default())?;
+    let reply_remote = CString::new(reply.map(|r| r.remote_jid.as_str()).unwrap_or_default())?;
     let response = unsafe {
         C_SendMedia(
             handle,
@@ -245,6 +253,7 @@ pub fn send_media(
             reply_id.as_ptr(),
             reply_participant.as_ptr(),
             reply_text.as_ptr(),
+            reply_remote.as_ptr(),
         )
     };
     take_c_string(response)

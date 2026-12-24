@@ -330,7 +330,7 @@ func TestBuildTextMessageSetsMentionedJID(t *testing.T) {
 	// A mention list upgrades a plain conversation to an ExtendedTextMessage
 	// so the MentionedJID metadata reaches the recipient.
 	mentioned := []string{"123@s.whatsapp.net"}
-	message := buildTextMessage(nil, "hi @123", "", "", "", mentioned)
+	message := buildTextMessage(nil, "hi @123", "", "", "", "", mentioned)
 	if message.GetExtendedTextMessage() == nil {
 		t.Fatal("expected an extended text message when mentions are present")
 	}
@@ -340,9 +340,27 @@ func TestBuildTextMessageSetsMentionedJID(t *testing.T) {
 	}
 }
 
+func TestBuildTextMessageQuotesStatusUpdateFromItsOwnChat(t *testing.T) {
+	// A private reply to a Status update goes to the author's chat, so the
+	// quote has to say the quoted message lives in status@broadcast.
+	message := buildTextMessage(nil, "nice", "S", "1@s.whatsapp.net", "status@broadcast", "Photo", nil)
+	ctx := message.GetExtendedTextMessage().GetContextInfo()
+	if ctx.GetStanzaID() != "S" || ctx.GetParticipant() != "1@s.whatsapp.net" {
+		t.Fatalf("unexpected quote target: %v", ctx)
+	}
+	if ctx.GetRemoteJID() != "status@broadcast" {
+		t.Fatalf("expected the status chat as remote JID, got %q", ctx.GetRemoteJID())
+	}
+	// An ordinary reply names no remote chat.
+	plain := buildTextMessage(nil, "nice", "S", "1@s.whatsapp.net", "", "hi", nil)
+	if plain.GetExtendedTextMessage().GetContextInfo().RemoteJID != nil {
+		t.Fatal("expected no remote JID on an in-chat reply")
+	}
+}
+
 func TestBuildTextMessageWithoutMentionsStaysPlain(t *testing.T) {
 	// No reply and no mentions must keep the plain Conversation form.
-	message := buildTextMessage(nil, "hi", "", "", "", nil)
+	message := buildTextMessage(nil, "hi", "", "", "", "", nil)
 	if message.GetConversation() != "hi" {
 		t.Fatalf("expected plain conversation, got %v", message)
 	}

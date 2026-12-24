@@ -5339,6 +5339,7 @@ impl App {
             ),
         );
         self.message_layout_cache.end_frame();
+        skip_cells_after_vs16(frame.buffer_mut());
         // This draw queued the terminal images it is still missing; start
         // building them now that the full set (and its priorities) is known.
         self.pump_image_protocol_builds();
@@ -14591,6 +14592,21 @@ impl App {
             self.state.status = "select a chat before sending".to_owned();
             return Ok(());
         };
+        // Anything sent to the Status chat itself would be published as the
+        // user's own Status. A reply to someone's update goes to them
+        // privately, quoting the update; nothing else is sent from here.
+        let replied_to_status = is_whatsapp_status_chat(&chat);
+        let chat = if replied_to_status {
+            let Some(author_chat) = self.status_reply_chat(&chat) else {
+                self.state.status =
+                    "Status is read-only here · select someone's update and choose Reply to answer privately"
+                        .to_owned();
+                return Ok(());
+            };
+            author_chat
+        } else {
+            chat
+        };
         let provider = self
             .providers
             .iter()
@@ -14786,12 +14802,47 @@ impl App {
         }
         self.state.status = if sent_in_thread {
             "sent thread reply".to_owned()
+        } else if replied_to_status {
+            format!("replied privately to {}", chat.name)
         } else if total > 1 {
             format!("sent {total} attachments to {}", chat.name)
         } else {
             format!("sent message to {}", chat.name)
         };
         Ok(())
+    }
+
+    /// The private chat a reply to a Status update is sent to: the chat with
+    /// the update's author. `None` unless the composer is replying to someone
+    /// else's update. In-memory lookup only.
+    fn status_reply_chat(&self, status_chat: &Chat) -> Option<Chat> {
+        let update = self
+            .state
+            .reply_to
+            .as_ref()
+            .and_then(|id| self.message_by_id(id))
+            .filter(|message| !message.is_from_me)?;
+        let chat_id = whatsapp_direct_chat_id(&update.sender.platform_id)?;
+        if let Some(existing) = self.state.chats.iter().find(|candidate| {
+            candidate.account == status_chat.account && candidate.id.as_ref() == chat_id
+        }) {
+            return Some(existing.clone());
+        }
+        // No conversation with this person yet: the reply starts one.
+        Some(Chat {
+            id: Arc::from(chat_id),
+            name: update.sender.display_name.clone(),
+            avatar: update.sender.avatar.clone(),
+            is_group: false,
+            kind: ChatKind::Direct,
+            unread_count: 0,
+            muted: false,
+            pinned: false,
+            last_message_at: None,
+            last_message_preview: None,
+            last_read_at: None,
+            ..status_chat.clone()
+        })
     }
 
     fn auto_attachment_from_compose_text(
@@ -16365,6 +16416,21 @@ impl App {
     /// regroup. Bounded in-memory work: one hash pass over the loaded
     /// updates, and a regroup only when that hash moved.
     fn sync_status_view(&mut self) {
+        // Leaving Status folds every person back up, so coming back starts
+        // from the short list again, and drops media still queued for the
+        // rows that were open. A text filter inside Status keeps them.
+        if !self
+            .state
+            .selected_chat()
+            .is_some_and(is_whatsapp_status_chat)
+            && (!self.state.status_expanded.is_empty() || !self.status_media_backlog.is_empty())
+        {
+            self.state.status_expanded.clear();
+            for media in self.status_media_backlog.drain(..) {
+                // Not attempted after all: opening the person again retries.
+                self.status_media_attempted.remove(&media.id);
+            }
+        }
         if !self.status_grouping_active() {
             if self.state.status_view_fingerprint.is_some() || !self.state.status_view.is_empty() {
                 self.rebuild_status_view();
@@ -23674,6 +23740,52 @@ fn group_status_messages(
         }
     }
     view
+}
+
+/// Marks the cell behind every emoji written with a variation selector
+/// (❤️, ☀️: a base character plus U+FE0F) as not to be drawn.
+///
+/// ratatui 0.30 sends that trailing cell as a separate update whenever it
+/// changed, without moving the cursor first. A terminal that gives such an
+/// emoji its two columns (kitty does) has already advanced past it, so the
+/// extra cell and the rest of the row land one column to the right: pane
+/// borders and scrollbars break on that row. The emoji itself covers the
+/// cell, so nothing needs to be sent for it. One pass over the frame's
+/// cells, with a cheap length check before anything else.
+fn skip_cells_after_vs16(buffer: &mut ratatui::buffer::Buffer) {
+    let row_width = buffer.area.width as usize;
+    if row_width == 0 {
+        return;
+    }
+    let cells = &mut buffer.content;
+    let mut index = 0;
+    while index < cells.len() {
+        let symbol = cells[index].symbol();
+        // U+FE0F alone is three bytes, so anything shorter cannot hold it.
+        let width = if symbol.len() > 3 && symbol.contains('\u{fe0f}') {
+            UnicodeWidthStr::width(symbol).max(1)
+        } else {
+            1
+        };
+        let row_end = (index / row_width + 1) * row_width;
+        for trailing in (index + 1)..(index + width).min(row_end).min(cells.len()) {
+            cells[trailing].set_skip(true);
+        }
+        index += width;
+    }
+}
+
+/// The chat id of the one-to-one WhatsApp conversation with `sender_jid`,
+/// without the device part a message-routing JID can carry
+/// (`123:4@s.whatsapp.net`). `None` for anything that is not a user JID.
+fn whatsapp_direct_chat_id(sender_jid: &str) -> Option<String> {
+    let jid = sender_jid.strip_prefix("whatsapp:").unwrap_or(sender_jid);
+    let (user, server) = jid.split_once('@')?;
+    let user = user.split(':').next().unwrap_or(user);
+    if user.is_empty() || !matches!(server, "s.whatsapp.net" | "lid") {
+        return None;
+    }
+    Some(format!("whatsapp:{user}@{server}"))
 }
 
 fn is_whatsapp_status_chat(chat: &Chat) -> bool {
@@ -32322,6 +32434,246 @@ mod tests {
             local_path: Some(local_path.to_path_buf()),
             thumbnail: None,
         })
+    }
+
+    /// Two chats on one WhatsApp account: Status, and a private chat with
+    /// Maria. Returns the app with Status selected.
+    /// Opens a chat by name whichever sidebar row it sits on.
+    async fn open_chat_named(app: &mut App, name: &str) -> Result<()> {
+        let index = app
+            .state
+            .chats
+            .iter()
+            .position(|chat| chat.name.as_ref() == name)
+            .with_context(|| format!("chat {name} should exist"))?;
+        if app.activate_chat_index(index) {
+            app.reload_selected_messages_after_navigation_with_options(true, false)
+                .await?;
+            drain_async_app_work(app).await?;
+        }
+        Ok(())
+    }
+
+    async fn status_app_with_maria(account: &str) -> Result<(App, Chat, Chat)> {
+        let account_id: ProviderId = Arc::from(account);
+        let mut status = test_chat(
+            &account_id,
+            Platform::WhatsApp,
+            "whatsapp:status@broadcast",
+            "Status",
+            ChatKind::Direct,
+        );
+        let mut maria = test_chat(
+            &account_id,
+            Platform::WhatsApp,
+            "whatsapp:40700000001@s.whatsapp.net",
+            "Maria",
+            ChatKind::Direct,
+        );
+        // Recent activity keeps both out of the folded "Older chats" row.
+        status.last_message_at = Some(Utc::now());
+        maria.last_message_at = Some(Utc::now() - ChronoDuration::minutes(1));
+        let provider = StaticTestProvider::with_account(
+            Account {
+                id: account_id.clone(),
+                platform: Platform::WhatsApp,
+                display_name: Arc::from("WhatsApp"),
+                avatar: None,
+            },
+            vec![status.clone(), maria.clone()],
+            Vec::new(),
+            OutboundCapabilities::all(),
+        );
+        let mut app = test_app_with_providers(vec![Arc::new(provider)]).await?;
+        open_chat_named(&mut app, "Status").await?;
+        assert!(
+            app.state()
+                .selected_chat()
+                .is_some_and(is_whatsapp_status_chat)
+        );
+        Ok((app, status, maria))
+    }
+
+    /// Expanded people fold back up once the user has been somewhere else,
+    /// and media still queued for them is dropped so it can be asked for
+    /// again later.
+    #[tokio::test]
+    async fn status_groups_collapse_after_leaving_and_returning() -> Result<()> {
+        let (mut app, status, _) = status_app_with_maria("whatsapp:status-leave").await?;
+        let missing = Path::new("/nonexistent/status-leave.jpg");
+        let updates: Vec<Message> = (0..6)
+            .map(|index| {
+                status_test_message(
+                    &status,
+                    &format!("m{index}"),
+                    "Maria",
+                    status_test_photo(&format!("leave-p{index}"), missing),
+                )
+            })
+            .collect();
+        app.state.messages = updates.clone();
+        app.apply_message_filter();
+        let maria = status_group_key(&updates[0]);
+        app.toggle_status_group(maria.clone());
+        assert_eq!(app.message_source().len(), 7);
+        assert!(!app.status_media_backlog.is_empty(), "downloads are capped");
+
+        // A text filter inside Status keeps the open rows.
+        app.state.filters.messages = "zzz".to_owned();
+        app.apply_message_filter();
+        app.sync_status_view();
+        app.state.filters.messages.clear();
+        app.apply_message_filter();
+        app.sync_status_view();
+        assert!(app.state.status_expanded.contains(&maria));
+
+        // Phase 1: another chat is selected; the next frame folds Status,
+        // before any background work has run.
+        let queued: Vec<Arc<str>> = app
+            .status_media_backlog
+            .iter()
+            .map(|media| media.id.clone())
+            .collect();
+        let maria_chat = app
+            .state
+            .chats
+            .iter()
+            .position(|chat| chat.name.as_ref() == "Maria")
+            .context("Maria's chat")?;
+        app.activate_chat_index(maria_chat);
+        app.sync_status_view();
+        assert!(app.state.status_expanded.is_empty());
+        assert!(app.status_media_backlog.is_empty());
+        assert!(
+            queued
+                .iter()
+                .all(|id| !app.status_media_attempted.contains(id)),
+            "dropped downloads can be asked for again"
+        );
+        app.reload_selected_messages_after_navigation_with_options(true, false)
+            .await?;
+        drain_async_app_work(&mut app).await?;
+
+        // Phase 2: back in Status there is one row per person again.
+        open_chat_named(&mut app, "Status").await?;
+        app.state.messages = updates;
+        app.apply_message_filter();
+        app.sync_status_view();
+        assert!(app.status_grouping_active());
+        assert_eq!(app.message_source().len(), 1);
+        Ok(())
+    }
+
+    /// Replying to an update writes to its author privately; text typed in
+    /// Status without a reply target goes nowhere and is kept.
+    #[tokio::test]
+    async fn status_reply_goes_to_the_author_and_plain_text_is_not_posted() -> Result<()> {
+        let (mut app, status, maria_chat) = status_app_with_maria("whatsapp:status-reply").await?;
+        let mut update = status_test_message(&status, "u1", "Maria", Content::Text("hi".into()));
+        update.sender.platform_id = Arc::from("40700000001:7@s.whatsapp.net");
+        let mut own = status_test_message(&status, "o1", "Me", Content::Text("mine".into()));
+        own.is_from_me = true;
+        app.store
+            .upsert_messages(&[update.clone(), own.clone()])
+            .await?;
+        app.state.messages = vec![update, own];
+
+        // No reply target: nothing is sent and the draft stays.
+        app.state.compose = compose_textarea_with_text("happy holidays");
+        app.state.sync_compose_cache();
+        app.send_composed_message().await?;
+        assert!(app.state.status.starts_with("Status is read-only here"));
+        assert_eq!(app.state.compose_text, "happy holidays");
+        // Nor is a "reply" to the user's own update.
+        app.state.reply_to = Some(Arc::from("o1"));
+        app.send_composed_message().await?;
+        assert_eq!(app.state.compose_text, "happy holidays");
+        let in_status = app
+            .store
+            .get_messages_for_chat(&status.account, &status.id, None, 10)
+            .await?;
+        assert_eq!(in_status.len(), 2, "nothing was added to Status");
+
+        // Replying to Maria's update lands in the chat with Maria.
+        app.state.reply_to = Some(Arc::from("u1"));
+        app.send_composed_message().await?;
+        assert_eq!(app.state.status, "replied privately to Maria");
+        assert!(app.state.compose_text.is_empty());
+        let with_maria = app
+            .store
+            .get_messages_for_chat(&maria_chat.account, &maria_chat.id, None, 10)
+            .await?;
+        assert_eq!(with_maria.len(), 1);
+        assert_eq!(with_maria[0].reply_to.as_deref(), Some("u1"));
+        assert!(with_maria[0].is_from_me);
+        let in_status = app
+            .store
+            .get_messages_for_chat(&status.account, &status.id, None, 10)
+            .await?;
+        assert_eq!(in_status.len(), 2);
+        assert!(
+            app.state()
+                .selected_chat()
+                .is_some_and(is_whatsapp_status_chat),
+            "the user stays in Status"
+        );
+        Ok(())
+    }
+
+    /// An emoji with a variation selector must not make ratatui send its
+    /// trailing cell: on kitty that shifts the rest of the row right.
+    #[test]
+    fn vs16_emoji_trailing_cell_is_never_sent_to_the_terminal() {
+        use ratatui::{buffer::Buffer, widgets::Widget};
+        let area = Rect::new(0, 0, 10, 2);
+        let mut previous = Buffer::empty(area);
+        Line::from("abcdefgh|").render(area, &mut previous);
+        let render = |fixed: bool| {
+            let mut next = Buffer::empty(area);
+            Paragraph::new(vec![
+                Line::from("a❤\u{fe0f}b|"),
+                Line::from("x🎄y❤\u{fe0f}"),
+            ])
+            .render(area, &mut next);
+            if fixed {
+                skip_cells_after_vs16(&mut next);
+            }
+            next
+        };
+        let sent = |next: &Buffer| -> Vec<(u16, u16)> {
+            previous
+                .diff(next)
+                .into_iter()
+                .map(|(x, y, _)| (x, y))
+                .collect()
+        };
+        // The bug this guards against: the cell behind ❤️ is sent on its own.
+        assert!(sent(&render(false)).contains(&(2, 0)));
+        let fixed = render(true);
+        let sent = sent(&fixed);
+        assert!(!sent.contains(&(2, 0)), "{sent:?}");
+        assert!(sent.contains(&(1, 0)) && sent.contains(&(3, 0)), "{sent:?}");
+        // Only variation-selector emoji are touched.
+        assert!(
+            !fixed[(2, 1)].skip,
+            "plain wide emoji keep ratatui's handling"
+        );
+        assert!(fixed[(5, 1)].skip);
+        assert!(!fixed[(3, 0)].skip && !fixed[(0, 1)].skip);
+    }
+
+    #[test]
+    fn whatsapp_direct_chat_id_drops_the_device_part() {
+        assert_eq!(
+            whatsapp_direct_chat_id("40700000001:7@s.whatsapp.net").as_deref(),
+            Some("whatsapp:40700000001@s.whatsapp.net")
+        );
+        assert_eq!(
+            whatsapp_direct_chat_id("whatsapp:123@lid").as_deref(),
+            Some("whatsapp:123@lid")
+        );
+        assert_eq!(whatsapp_direct_chat_id("mock:user:Maria"), None);
+        assert_eq!(whatsapp_direct_chat_id("status@broadcast"), None);
     }
 
     /// Status updates collapse to one row per person, ordered by each

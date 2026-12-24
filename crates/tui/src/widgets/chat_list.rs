@@ -970,7 +970,8 @@ fn chat_item(
         .or_else(|| {
             chat.last_message_preview
                 .as_deref()
-                .map(message_list::slack_emoji_shortcodes_to_display)
+                .map(plain_preview)
+                .map(|preview| message_list::slack_emoji_shortcodes_to_display(&preview))
         })
         .unwrap_or_else(|| sidebar_preview_placeholder(chat).to_owned());
     // The preview line must reserve the same account-badge column the name
@@ -1037,6 +1038,95 @@ fn chat_item(
             spans
         }),
     ])
+}
+
+/// How much of a stored preview is looked at; a sidebar row shows far less.
+const PREVIEW_SCAN_BYTES: usize = 600;
+
+/// A message preview as one line of plain text: link and mention markup is
+/// reduced to its label (`[@Ana](#user_mention#1)` and `<https://x|docs>`
+/// become `@Ana` and `docs`), emphasis and code markers and quote prefixes
+/// are dropped, and line breaks collapse to spaces. Bounded: scans at most
+/// [`PREVIEW_SCAN_BYTES`] of the text.
+pub(crate) fn plain_preview(text: &str) -> String {
+    let mut end = text.len().min(PREVIEW_SCAN_BYTES);
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    let mut out = String::with_capacity(end);
+    for line in text[..end].lines() {
+        let line = line.trim();
+        let mut rest = line
+            .strip_prefix('>')
+            .filter(|quoted| quoted.is_empty() || quoted.starts_with(' '))
+            .unwrap_or(line);
+        while let Some(ch) = rest.chars().next() {
+            let link = match ch {
+                '[' => markdown_link_label(rest),
+                '<' => angle_link_label(rest),
+                _ => None,
+            };
+            if let Some((label, after)) = link {
+                out.push_str(label);
+                rest = after;
+                continue;
+            }
+            if let Some(after) = ["```", "**", "~~", "`"]
+                .iter()
+                .find_map(|marker| rest.strip_prefix(marker))
+            {
+                rest = after;
+                continue;
+            }
+            let after = &rest[ch.len_utf8()..];
+            if ch == '*' && emphasis_star(out.chars().last(), after.chars().next()) {
+                rest = after;
+                continue;
+            }
+            out.push(ch);
+            rest = after;
+        }
+        out.push(' ');
+    }
+    out.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// `[label](target)` at the start of `text`: the label and what follows the
+/// link. A target cut off by truncation (no closing parenthesis, nothing but
+/// the target left) still counts.
+fn markdown_link_label(text: &str) -> Option<(&str, &str)> {
+    let close = text.find("](")?;
+    let label = &text[1..close];
+    if label.is_empty() || label.contains('[') {
+        return None;
+    }
+    let target = &text[close + 2..];
+    let (target, after) = match target.find(')') {
+        Some(end) => (&target[..end], &target[end + 1..]),
+        None => (target, ""),
+    };
+    (!target.contains(char::is_whitespace)).then_some((label, after))
+}
+
+/// Slack's `<target|label>` or `<target>` at the start of `text`.
+fn angle_link_label(text: &str) -> Option<(&str, &str)> {
+    let close = text.find('>')?;
+    let inner = &text[1..close];
+    let (target, label) = inner.split_once('|').unwrap_or((inner, inner));
+    let is_link = ["http://", "https://", "mailto:", "@", "#", "!"]
+        .iter()
+        .any(|prefix| target.starts_with(prefix));
+    (is_link && !target.contains(char::is_whitespace) && !label.is_empty())
+        .then_some((label, &text[close + 1..]))
+}
+
+/// Whether a lone `*` between `previous` and `next` opens or closes
+/// emphasis (`*bold*`) rather than standing for itself (`2*3`, `2 * 3`).
+fn emphasis_star(previous: Option<char>, next: Option<char>) -> bool {
+    let edge =
+        |ch: Option<char>| ch.is_none_or(|ch| ch.is_whitespace() || ch.is_ascii_punctuation());
+    let word = |ch: Option<char>| ch.is_some_and(|ch| !ch.is_whitespace());
+    (edge(previous) && word(next)) || (word(previous) && edge(next))
 }
 
 fn section_item(title: &str) -> ListItem<'static> {
@@ -1482,12 +1572,17 @@ fn avatar_placeholder(chat: &Chat, theme: Theme, bg: Option<Color>) -> [Vec<Span
         return transparent_initials_avatar_placeholder(chat, bg);
     }
 
+    // A tile one and a half rows tall: the top row is only half filled, so
+    // tiles of neighbouring chats do not merge into one block and the
+    // initials sit nearer the tile's middle.
     let label = avatar_label(chat);
-    let tile_style = Style::default().fg(theme.foreground).bg(avatar_color(chat));
+    let color = avatar_color(chat);
+    let cap_style = style_with_optional_bg(Style::default().fg(color), bg);
+    let tile_style = Style::default().fg(theme.foreground).bg(color);
 
     [
-        vec![Span::styled("    ", tile_style)],
-        vec![Span::styled(format!("{label:^4}"), tile_style)],
+        vec![Span::styled("▄▄▄▄", cap_style)],
+        vec![Span::styled(format!("{:^4}", label.trim_end()), tile_style)],
     ]
 }
 
@@ -3055,5 +3150,58 @@ mod tests {
 
     fn arc_str(value: impl AsRef<str>) -> Arc<str> {
         Arc::from(value.as_ref())
+    }
+
+    /// Solid initials tiles leave half a row free above them, so the tiles
+    /// of neighbouring chats stay apart.
+    #[test]
+    fn solid_initials_tile_is_separated_from_the_row_above() {
+        let mut chat = sample_chats()[3].clone();
+        chat.platform = Platform::ClickUp;
+        chat.name = Arc::from("Support Dev Escalation");
+        let tile = avatar_placeholder(&chat, Theme::default(), None);
+        assert_eq!(tile[0][0].content.as_ref(), "▄▄▄▄");
+        assert_eq!(tile[0][0].style.bg, None);
+        assert_eq!(tile[0][0].style.fg, tile[1][0].style.bg);
+        assert_eq!(tile[1][0].content.as_ref(), " SD ");
+        chat.name = Arc::from("Deploy");
+        let tile = avatar_placeholder(&chat, Theme::default(), None);
+        assert_eq!(tile[1][0].content.as_ref(), " D  ");
+    }
+
+    #[test]
+    fn plain_preview_reduces_markup_to_readable_text() {
+        assert_eq!(
+            plain_preview("Hi [@Vlad Bolota](#user_mention#49810918) I checked"),
+            "Hi @Vlad Bolota I checked"
+        );
+        // A link target cut off by the stored preview's own truncation.
+        assert_eq!(
+            plain_preview("[@Vlad Bolota](#user_mention#498109"),
+            "@Vlad Bolota"
+        );
+        assert_eq!(
+            plain_preview("**☀️ Marketing & Sales Daily · Thu, Dec 24**\n\n> Quick snapshot"),
+            "☀️ Marketing & Sales Daily · Thu, Dec 24 Quick snapshot"
+        );
+        assert_eq!(
+            plain_preview("see <https://example.com/a|the docs> and <https://x.io>"),
+            "see the docs and https://x.io"
+        );
+        assert_eq!(
+            plain_preview("deployed *`api-server`* on ~~old~~ ```prod```"),
+            "deployed api-server on old prod"
+        );
+        // Things that only look like markup stay.
+        assert_eq!(plain_preview("2*3 = 6, 2 * 3 too"), "2*3 = 6, 2 * 3 too");
+        assert_eq!(plain_preview("a < b and b > c"), "a < b and b > c");
+        assert_eq!(plain_preview("[draft] not a link"), "[draft] not a link");
+        assert_eq!(
+            plain_preview("list [1] (see below)"),
+            "list [1] (see below)"
+        );
+        // Bounded, and never splits a character.
+        let long = "é".repeat(2_000);
+        assert!(plain_preview(&long).len() <= PREVIEW_SCAN_BYTES);
     }
 }

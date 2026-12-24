@@ -505,6 +505,9 @@ impl Provider for WhatsAppProvider {
         // suffix, so normalize to the device-less identity before sending.
         // Group JIDs have no device part, so this is a no-op for them.
         let chat_jid = normalize_whatsapp_jid(&chat_jid);
+        if chat_jid == WHATSAPP_STATUS_JID {
+            bail!("posting a WhatsApp Status update is not supported; reply to an update instead")
+        }
 
         let reply = reply_to.map(whatsapp_reply_target);
         let reply = reply.as_ref();
@@ -2987,6 +2990,10 @@ fn whatsapp_jid_from_chat_id(chat_id: &ChatId) -> String {
         .to_owned()
 }
 
+/// The pseudo-chat Status updates arrive in. Sending to it publishes a Status
+/// update to every contact who can see the user's Status.
+const WHATSAPP_STATUS_JID: &str = "status@broadcast";
+
 /// Builds the reply target the bridge needs to attach a WhatsApp reply
 /// `ContextInfo`: the quoted message's stanza id, the quoted sender's JID
 /// (passed through as-is; "me"/empty is resolved to our own JID inside the
@@ -2996,6 +3003,11 @@ fn whatsapp_reply_target(message: &Message) -> bridge::ReplyTarget {
         id: message.id.to_string(),
         participant: message.sender.platform_id.to_string(),
         quoted_text: whatsapp_quoted_preview(&message.content),
+        remote_jid: if whatsapp_jid_from_chat_id(&message.chat_id) == WHATSAPP_STATUS_JID {
+            WHATSAPP_STATUS_JID.to_owned()
+        } else {
+            String::new()
+        },
     }
 }
 

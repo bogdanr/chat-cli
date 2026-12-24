@@ -718,7 +718,7 @@ func describeSendError(err error) string {
 }
 
 //export C_SendText
-func C_SendText(clientID C.uint64_t, chatJID *C.char, text *C.char, replyID *C.char, replyParticipant *C.char, replyText *C.char, mentionedJIDs *C.char) *C.char {
+func C_SendText(clientID C.uint64_t, chatJID *C.char, text *C.char, replyID *C.char, replyParticipant *C.char, replyText *C.char, mentionedJIDs *C.char, replyRemote *C.char) *C.char {
 	mu.Lock()
 	c, ok := clients[uint64(clientID)]
 	mu.Unlock()
@@ -730,6 +730,7 @@ func C_SendText(clientID C.uint64_t, chatJID *C.char, text *C.char, replyID *C.c
 	replyIDRaw := C.GoString(replyID)
 	replyParticipantRaw := C.GoString(replyParticipant)
 	replyTextRaw := C.GoString(replyText)
+	replyRemoteRaw := C.GoString(replyRemote)
 	mentioned := parseMentionedJIDs(C.GoString(mentionedJIDs))
 	if strings.HasPrefix(c.dbPath, "test:") {
 		chat := C.GoString(chatJID)
@@ -752,8 +753,11 @@ func C_SendText(clientID C.uint64_t, chatJID *C.char, text *C.char, replyID *C.c
 	if err != nil {
 		return cJSON(bridgeEvent{Type: "error", Message: fmt.Sprintf("invalid WhatsApp chat JID: %v", err)})
 	}
+	if jid.Server == types.BroadcastServer {
+		return cJSON(bridgeEvent{Type: "error", Message: errStatusPostUnsupported})
+	}
 
-	resp, err := c.wa.SendMessage(context.Background(), jid, buildTextMessage(c, body, replyIDRaw, replyParticipantRaw, replyTextRaw, mentioned))
+	resp, err := c.wa.SendMessage(context.Background(), jid, buildTextMessage(c, body, replyIDRaw, replyParticipantRaw, replyRemoteRaw, replyTextRaw, mentioned))
 	if err != nil {
 		return cJSON(bridgeEvent{Type: "error", Message: fmt.Sprintf("send WhatsApp message: %s", describeSendError(err))})
 	}
@@ -776,7 +780,7 @@ func C_SendText(clientID C.uint64_t, chatJID *C.char, text *C.char, replyID *C.c
 }
 
 //export C_SendMedia
-func C_SendMedia(clientID C.uint64_t, chatJID *C.char, path *C.char, mimeType *C.char, fileName *C.char, caption *C.char, contentType *C.char, replyID *C.char, replyParticipant *C.char, replyText *C.char) *C.char {
+func C_SendMedia(clientID C.uint64_t, chatJID *C.char, path *C.char, mimeType *C.char, fileName *C.char, caption *C.char, contentType *C.char, replyID *C.char, replyParticipant *C.char, replyText *C.char, replyRemote *C.char) *C.char {
 	mu.Lock()
 	c, ok := clients[uint64(clientID)]
 	mu.Unlock()
@@ -792,6 +796,7 @@ func C_SendMedia(clientID C.uint64_t, chatJID *C.char, path *C.char, mimeType *C
 	replyIDRaw := C.GoString(replyID)
 	replyParticipantRaw := C.GoString(replyParticipant)
 	replyTextRaw := C.GoString(replyText)
+	replyRemoteRaw := C.GoString(replyRemote)
 	contentRaw := strings.ToLower(strings.TrimSpace(C.GoString(contentType)))
 	contentRaw = normalizeOutboundContentType(contentRaw, mimeRaw)
 	if contentRaw == "" {
@@ -835,6 +840,9 @@ func C_SendMedia(clientID C.uint64_t, chatJID *C.char, path *C.char, mimeType *C
 	if err != nil {
 		return cJSON(bridgeEvent{Type: "error", Message: fmt.Sprintf("invalid WhatsApp chat JID: %v", err)})
 	}
+	if jid.Server == types.BroadcastServer {
+		return cJSON(bridgeEvent{Type: "error", Message: errStatusPostUnsupported})
+	}
 	dataPath, messageMime, messageContentType, cleanup, err := prepareOutboundMediaUpload(c, pathRaw, mimeRaw, contentRaw)
 	if err != nil {
 		return cJSON(bridgeEvent{Type: "error", Message: err.Error()})
@@ -860,7 +868,7 @@ func C_SendMedia(clientID C.uint64_t, chatJID *C.char, path *C.char, mimeType *C
 	if message == nil {
 		return cJSON(bridgeEvent{Type: "error", Message: "unsupported WhatsApp media type"})
 	}
-	if ctx := c.buildReplyContext(replyIDRaw, replyParticipantRaw, replyTextRaw); ctx != nil {
+	if ctx := c.buildReplyContext(replyIDRaw, replyParticipantRaw, replyRemoteRaw, replyTextRaw); ctx != nil {
 		attachContextInfo(message, ctx)
 	}
 	resp, err := c.wa.SendMessage(context.Background(), jid, message)
@@ -940,7 +948,7 @@ func C_EditMessage(clientID C.uint64_t, chatJID *C.char, messageID *C.char, text
 		return cJSON(bridgeEvent{Type: "error", Message: fmt.Sprintf("invalid WhatsApp chat JID: %v", err)})
 	}
 
-	content := buildTextMessage(c, body, "", "", "", mentioned)
+	content := buildTextMessage(c, body, "", "", "", "", mentioned)
 	if _, err := c.wa.SendMessage(context.Background(), jid, c.wa.BuildEdit(jid, targetID, content)); err != nil {
 		return cJSON(bridgeEvent{Type: "error", Message: fmt.Sprintf("edit WhatsApp message: %s", describeSendError(err))})
 	}
@@ -1548,13 +1556,19 @@ func (c *client) ownJID() string {
 	return ""
 }
 
+// Sending to status@broadcast publishes a Status update to every contact who
+// can see the user's Status; nothing in chat-cli asks for that on purpose.
+const errStatusPostUnsupported = "posting a WhatsApp Status update is not supported"
+
 // buildReplyContext constructs a WhatsApp ContextInfo that links an outgoing
 // message to the message it replies to, so recipients render it as a native
 // quoted reply. replyID is the quoted message's stanza ID; participant is the
 // quoted sender's JID (empty or "me" resolves to our own JID); quotedText is a
 // plain-text fallback shown when the recipient cannot resolve the original
-// message locally. Returns nil when there is no reply target.
-func (c *client) buildReplyContext(replyID, participant, quotedText string) *waProto.ContextInfo {
+// message locally. remote is the chat the quoted message lives in when that
+// is not the chat being sent to: a private reply to a Status update quotes a
+// message from status@broadcast. Returns nil when there is no reply target.
+func (c *client) buildReplyContext(replyID, participant, remote, quotedText string) *waProto.ContextInfo {
 	replyID = strings.TrimSpace(replyID)
 	if replyID == "" {
 		return nil
@@ -1568,6 +1582,12 @@ func (c *client) buildReplyContext(replyID, participant, quotedText string) *waP
 	if participant != "" {
 		if jid, err := types.ParseJID(participant); err == nil {
 			ctx.Participant = proto.String(jid.String())
+		}
+	}
+
+	if remote = strings.TrimSpace(remote); remote != "" {
+		if jid, err := types.ParseJID(remote); err == nil {
+			ctx.RemoteJID = proto.String(jid.String())
 		}
 	}
 
@@ -1599,8 +1619,8 @@ func parseMentionedJIDs(raw string) []string {
 // buildTextMessage returns the outgoing text message body, upgrading a plain
 // conversation to an ExtendedTextMessage when a reply context or mention list
 // is present so the quote and MentionedJID metadata survive to the recipient.
-func buildTextMessage(c *client, body, replyID, participant, quotedText string, mentionedJIDs []string) *waProto.Message {
-	ctx := c.buildReplyContext(replyID, participant, quotedText)
+func buildTextMessage(c *client, body, replyID, participant, remote, quotedText string, mentionedJIDs []string) *waProto.Message {
+	ctx := c.buildReplyContext(replyID, participant, remote, quotedText)
 	if len(mentionedJIDs) > 0 {
 		if ctx == nil {
 			ctx = &waProto.ContextInfo{}
