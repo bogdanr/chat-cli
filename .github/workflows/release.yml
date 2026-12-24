@@ -2,8 +2,8 @@ name: Release
 
 # Builds the prebuilt binaries and attaches them to a GitHub Release whenever a
 # version tag is pushed. The asset names here MUST stay in sync with the
-# `[package.metadata.binstall]` overrides in `crates/chat-cli/Cargo.toml`, since
-# `cargo binstall chat-cli` downloads these exact files.
+# `[package.metadata.binstall]` overrides in `packaging/crates-io/Cargo.toml` and
+# with `install.sh` and `install.ps1`, which download these exact files.
 
 on:
   push:
@@ -51,8 +51,23 @@ jobs:
           CC: x86_64-linux-musl-gcc
           CC_x86_64_unknown_linux_musl: x86_64-linux-musl-gcc
           CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER: x86_64-linux-musl-gcc
+          # musl-gcc ignores -static-pie and links a binary that asks for
+          # /lib/ld-musl-x86_64.so.1, which only musl distributions have.
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_RUSTFLAGS: -C relocation-model=static
           CGO_ENABLED: "1"
         run: cargo build --release -p chat-cli --target x86_64-unknown-linux-musl
+
+      - name: Check that both binaries start
+        shell: bash
+        run: |
+          set -euo pipefail
+          musl=target/x86_64-unknown-linux-musl/release/chat-cli
+          target/release/chat-cli --version
+          "$musl" --version
+          if readelf -lW "$musl" | grep INTERP; then
+            echo "the musl binary is not self-contained" >&2
+            exit 1
+          fi
 
       - name: Package Linux binaries
         shell: bash
@@ -65,9 +80,17 @@ jobs:
           tar -C dist -czf dist/chat-cli-x86_64-linux-musl.tar.gz chat-cli-x86_64-linux-musl
           (cd dist && sha256sum chat-cli-x86_64-linux-gnu.tar.gz chat-cli-x86_64-linux-musl.tar.gz > chat-cli-linux.sha256)
 
+      # The other jobs upload without a body, which leaves this one in place.
+      - name: Take the release notes from CHANGELOG.md
+        shell: bash
+        run: |
+          set -euo pipefail
+          scripts/release-notes.sh "${GITHUB_REF_NAME#v}" > dist/notes.md
+
       - name: Upload to release
         uses: softprops/action-gh-release@v2
         with:
+          body_path: dist/notes.md
           files: |
             dist/chat-cli-x86_64-linux-gnu.tar.gz
             dist/chat-cli-x86_64-linux-musl.tar.gz

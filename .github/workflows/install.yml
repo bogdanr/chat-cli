@@ -1,0 +1,53 @@
+name: Install scripts
+
+# Runs the one-line installers for real, against the latest release.
+
+on:
+  push:
+    branches: [master]
+    paths: [install.sh, install.ps1, .github/workflows/install.yml]
+  pull_request:
+    paths: [install.sh, install.ps1, .github/workflows/install.yml]
+  workflow_run:
+    workflows: [Release]
+    types: [completed]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  unix:
+    name: install.sh (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Lint
+        if: runner.os == 'Linux'
+        run: shellcheck install.sh scripts/*.sh
+      - name: Install, then update in place
+        run: |
+          sh < install.sh
+          sh < install.sh
+          ~/.local/bin/chat-cli --version
+
+  windows:
+    name: install.ps1 (${{ matrix.shell }})
+    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        shell: [pwsh, powershell]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install, then update in place
+        run: |
+          ${{ matrix.shell }} -NoProfile -ExecutionPolicy Bypass -Command "Get-Content -Raw install.ps1 | iex; Get-Content -Raw install.ps1 | iex; chat-cli --version; exit `$LASTEXITCODE"
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          $path = [Environment]::GetEnvironmentVariable('Path', 'User') -split ';'
+          $mine = @($path | Where-Object { $_ -like '*Programs\chat-cli' })
+          if ($mine.Count -ne 1) { throw "expected one PATH entry, got $($mine.Count)" }
