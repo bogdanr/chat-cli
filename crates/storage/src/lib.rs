@@ -1303,6 +1303,7 @@ impl Store {
     ) -> Result<Vec<ThreadSummary>> {
         let conn = self.conn.lock().await;
         let mut summaries = thread_summaries_on_conn(&conn, account_id, None)?;
+        // A tracked count can outlive the replies it counted.
         summaries.retain(|summary| summary.unread_reply_count > 0);
         Ok(summaries)
     }
@@ -2659,9 +2660,9 @@ impl ThreadAgg {
     }
 }
 
-/// Build [`ThreadSummary`] aggregates for an account, optionally scoped to a
-/// single chat. Threads with no replies (root-only) are omitted. Results are
-/// ordered by most recent reply first.
+/// Build [`ThreadSummary`] aggregates for a single chat, or for the threads of
+/// the whole account that have unread replies. Threads with no replies
+/// (root-only) are omitted. Results are ordered by most recent reply first.
 fn thread_summaries_on_conn(
     conn: &Connection,
     account_id: &ProviderId,
@@ -2757,7 +2758,13 @@ fn thread_summaries_on_conn(
             handle_row(id, c, t, s, ts, mine, ct, txt, cap, mentioned);
         }
     } else {
-        let mut stmt = conn.prepare(&format!("{select} ORDER BY timestamp ASC"))?;
+        // Runs after every message and chat switch, so it must not read every
+        // thread the account ever had.
+        let mut stmt = conn.prepare(&format!(
+            "{select} AND thread_id IN (
+                 SELECT thread_id FROM thread_reads WHERE account_id = ?1 AND unread_count > 0
+             ) ORDER BY timestamp ASC"
+        ))?;
         let rows = stmt.query_map(params![account_id.as_ref()], |row| {
             Ok((
                 row.get::<_, String>(0)?,

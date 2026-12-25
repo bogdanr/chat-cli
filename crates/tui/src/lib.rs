@@ -2,6 +2,7 @@ pub mod app;
 pub mod attach;
 pub(crate) mod clipboard;
 pub mod event;
+mod frame_cache;
 pub mod launch;
 pub(crate) mod member_profile;
 pub mod theme;

@@ -2,6 +2,7 @@
 mod member_ui;
 
 use crate::attach::{self, format_byte_size};
+use crate::frame_cache::FrameCache;
 use crate::launch;
 use crate::member_profile::{
     self, ChatStatsFetchResult, DetailsMemberHit, LastMessageFetchResult, MemberExtras,
@@ -106,6 +107,9 @@ const WHATSAPP_INITIAL_HISTORY_PAGES: usize = 2;
 const SELECTED_CHAT_MESSAGE_LIMIT: usize = 5000;
 const MAX_PROVIDER_EVENTS_PER_DRAIN: usize = 16;
 const MAX_COMPLETION_EVENTS_PER_DRAIN: usize = 4;
+/// Built terminal images kept for scrolling back or reopening a chat: a few
+/// hundred inline photos, or a handful in the viewer.
+const IMAGE_PROTOCOL_CACHE_BYTES: usize = 32 * 1024 * 1024;
 const COMPLETION_DRAIN_BUDGET: Duration = Duration::from_millis(8);
 /// Delay before a message that arrives in the chat the user is looking at is
 /// reported read, so a burst is acknowledged once and a glance away cancels it.
@@ -3358,7 +3362,7 @@ pub struct App {
     /// Built terminal images. Shared (`Arc`) because a Kitty protocol carries
     /// its whole transmit payload, megabytes for a viewer-sized image, and
     /// the draw path looks every visible image up on every frame.
-    image_protocol_cache: HashMap<ImageProtocolKey, Result<Arc<Protocol>, String>>,
+    image_protocol_cache: FrameCache<ImageProtocolKey, Result<Arc<Protocol>, String>>,
     /// Keys that are queued or being built.
     pending_image_protocols: HashSet<ImageProtocolKey>,
     /// Builds waiting for a worker, in request order.
@@ -3576,7 +3580,7 @@ impl App {
             discovery_generation: 0,
             pending_discovery_query: None,
             image_picker: None,
-            image_protocol_cache: HashMap::new(),
+            image_protocol_cache: FrameCache::new(IMAGE_PROTOCOL_CACHE_BYTES),
             pending_image_protocols: HashSet::new(),
             queued_image_protocols: Vec::new(),
             running_image_protocols: 0,
@@ -3742,6 +3746,7 @@ impl App {
             }
             AppEvent::Tick => {
                 self.handle_tick().await?;
+                release_idle_decoded_images(DECODED_IMAGE_IDLE);
                 self.schedule_on_demand_archive_sync().await?;
             }
             AppEvent::Provider(provider_id, event) => {
@@ -4107,8 +4112,7 @@ impl App {
                     result.waited.as_secs_f64() * 1000.0,
                 ),
             );
-            self.image_protocol_cache
-                .insert(result.key, result.result.map(Arc::new));
+            self.cache_image_protocol(result.key, result.result.map(Arc::new));
             changed = true;
         }
         if changed {
@@ -4127,6 +4131,25 @@ impl App {
             );
         }
         changed
+    }
+
+    fn cache_image_protocol(
+        &mut self,
+        key: ImageProtocolKey,
+        result: Result<Arc<Protocol>, String>,
+    ) {
+        // The protocol does not tell its size; it is at most the area's
+        // pixels as base64 RGBA.
+        let size = match (&result, &self.image_picker) {
+            (Ok(_), Some(picker)) => {
+                let font = picker.font_size();
+                let cells = usize::from(key.width) * usize::from(key.height);
+                cells * usize::from(font.width) * usize::from(font.height) * 16 / 3
+            }
+            _ => 0,
+        };
+        self.image_protocol_cache
+            .insert(key, result, size, self.draw_frame_counter);
     }
 
     fn finish_image_protocol_build(&mut self, priority: ImageProtocolPriority) {
@@ -10134,7 +10157,9 @@ impl App {
             TerminalImageResizeMode::Fit,
             ImageProtocolPriority::Viewer,
         )?;
-        self.image_protocol_cache.get(&key).cloned()
+        self.image_protocol_cache
+            .get(&key, self.draw_frame_counter)
+            .cloned()
     }
 
     /// An inline preview's protocol for `path`: scaled to fit inside `size`,
@@ -10156,7 +10181,9 @@ impl App {
             resize_mode,
             ImageProtocolPriority::Background,
         )?;
-        self.image_protocol_cache.get(&key).cloned()
+        self.image_protocol_cache
+            .get(&key, self.draw_frame_counter)
+            .cloned()
     }
 
     fn cached_terminal_image_protocol_from_bytes(
@@ -10166,7 +10193,9 @@ impl App {
         size: Size,
     ) -> Option<std::result::Result<Arc<Protocol>, String>> {
         let key = self.queue_terminal_image_protocol_from_bytes(label_path, bytes, size)?;
-        self.image_protocol_cache.get(&key).cloned()
+        self.image_protocol_cache
+            .get(&key, self.draw_frame_counter)
+            .cloned()
     }
 
     fn render_inline_hd_image_previews(&mut self, frame: &mut Frame<'_>, messages_area: Rect) {
@@ -10484,8 +10513,7 @@ impl App {
             resize_mode,
         };
         if size.width == 0 || size.height == 0 {
-            self.image_protocol_cache
-                .insert(key.clone(), Err("image area is too small".to_owned()));
+            self.cache_image_protocol(key.clone(), Err("image area is too small".to_owned()));
             return Some(key);
         }
         self.request_image_protocol(
@@ -10515,8 +10543,7 @@ impl App {
             resize_mode: TerminalImageResizeMode::Fit,
         };
         if size.width == 0 || size.height == 0 {
-            self.image_protocol_cache
-                .insert(key.clone(), Err("image area is too small".to_owned()));
+            self.cache_image_protocol(key.clone(), Err("image area is too small".to_owned()));
             return Some(key);
         }
         self.request_image_protocol(
@@ -21392,16 +21419,30 @@ const DECODED_IMAGE_CACHE_MAX_BYTES: u64 = 64 * 1024 * 1024;
 /// in the viewer reuses the decode its inline preview already paid for.
 const DECODED_IMAGE_CACHE_TOTAL_BYTES: usize = 96 * 1024 * 1024;
 
+/// How long a decoded image is kept after its last use. The cache is there for
+/// the next few presentations of a photo the user is looking at now; kept for
+/// longer it is most of the app's memory.
+const DECODED_IMAGE_IDLE: Duration = Duration::from_secs(20);
+
 struct DecodedImageCacheEntry {
     path: PathBuf,
     modified: Option<SystemTime>,
     file_len: u64,
+    last_used: Instant,
     image: image::DynamicImage,
 }
 
 fn decoded_image_cache() -> &'static StdMutex<VecDeque<DecodedImageCacheEntry>> {
     static CACHE: OnceLock<StdMutex<VecDeque<DecodedImageCacheEntry>>> = OnceLock::new();
     CACHE.get_or_init(|| StdMutex::new(VecDeque::new()))
+}
+
+/// Drops decoded images unused for `idle`. Never waits: if a worker holds the
+/// cache, the next tick tries again.
+fn release_idle_decoded_images(idle: Duration) {
+    if let Ok(mut cache) = decoded_image_cache().try_lock() {
+        cache.retain(|entry| entry.last_used.elapsed() < idle);
+    }
 }
 
 /// Decode `path`, reusing a recent decode of the same (unmodified) file when
@@ -21411,11 +21452,12 @@ fn decode_image_with_shared_cache(path: &Path) -> std::result::Result<image::Dyn
     let modified = metadata.as_ref().and_then(|meta| meta.modified().ok());
     let file_len = metadata.as_ref().map(|meta| meta.len()).unwrap_or(0);
 
-    if let Ok(cache) = decoded_image_cache().lock()
-        && let Some(entry) = cache.iter().find(|entry| {
+    if let Ok(mut cache) = decoded_image_cache().lock()
+        && let Some(entry) = cache.iter_mut().find(|entry| {
             entry.path == path && entry.modified == modified && entry.file_len == file_len
         })
     {
+        entry.last_used = Instant::now();
         return Ok(entry.image.clone());
     }
 
@@ -21435,6 +21477,7 @@ fn decode_image_with_shared_cache(path: &Path) -> std::result::Result<image::Dyn
             path: path.to_path_buf(),
             modified,
             file_len,
+            last_used: Instant::now(),
             image: image.clone(),
         });
         cache.truncate(DECODED_IMAGE_CACHE_CAPACITY);

@@ -6,6 +6,8 @@ What changed for people who use chat-cli. Newest first.
 
 - The `linux-musl` binary, used on Alpine and on systems with an older glibc,
   no longer crashes right after it starts.
+- Much less memory after browsing chats with photos, most of all on Linux.
+- Shorter pauses when you open a chat, if you have many Slack threads.
 
 ## 0.8.0 - 2026-12-24
 

@@ -176,7 +176,32 @@ enum NotificationCommand {
 /// atomic, so abandoning it cannot corrupt the store.
 const SHUTDOWN_GRACE: Duration = Duration::from_millis(750);
 
+/// Makes glibc give memory back. Decoding photos on many threads takes tens of
+/// megabytes for a moment; by default glibc then keeps them in a separate pool
+/// per thread, and the app grows to several times what it uses.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+fn limit_allocator_retention() {
+    use std::ffi::c_int;
+
+    // From malloc.h.
+    const M_TRIM_THRESHOLD: c_int = -1;
+    const M_MMAP_THRESHOLD: c_int = -3;
+    const M_ARENA_MAX: c_int = -8;
+    unsafe extern "C" {
+        fn mallopt(param: c_int, value: c_int) -> c_int;
+    }
+    // SAFETY: called first thing in main. An unsupported value is refused
+    // and leaves the default.
+    unsafe {
+        mallopt(M_MMAP_THRESHOLD, 256 * 1024);
+        mallopt(M_TRIM_THRESHOLD, 256 * 1024);
+        mallopt(M_ARENA_MAX, 2);
+    }
+}
+
 fn main() -> Result<()> {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    limit_allocator_retention();
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
