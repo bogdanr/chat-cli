@@ -19,7 +19,9 @@ fn main() {
     if env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("musl") {
         let status = Command::new("objcopy")
             .arg("--rename-section")
-            .arg(".init_array=go_init_array,alloc,load,data,contents")
+            // Without section flags: given any, older binutils drop the
+            // section's relocations, and with them the function's address.
+            .arg(".init_array=go_init_array")
             .arg(&archive)
             .status()
             .expect("failed to execute objcopy");
