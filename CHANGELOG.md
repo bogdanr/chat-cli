@@ -2,7 +2,7 @@
 
 What changed for people who use chat-cli. Newest first.
 
-## Unreleased
+## 0.8.1 - 2026-12-25
 
 - The `linux-musl` binary, used on Alpine and on systems with an older glibc,
   no longer crashes right after it starts.
