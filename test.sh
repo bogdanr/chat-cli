@@ -1,5 +1,5 @@
 #!/bin/bash
-cargo build --workspace
+cargo build --release -p chat-cli || exit 1
 
 source .env
 # Official chat-cli Slack app (enables the credential-free "Add to Slack" flow).
@@ -22,7 +22,6 @@ fi
 # link failures can be diagnosed. Unset this (or set to "") to silence it again.
 export CHATCLI_WHATSAPP_LOG="${CHATCLI_WHATSAPP_LOG:-debug}"
 export CHATCLI_WHATSAPP_CABLE_DUMP=1
-export CHAT_CLI_PERF_LOG_FILE=/tmp/slack-diag.log
 
 # ClickUp is opt-in: it only starts when a token is configured here, in .env, or
 # previously added from the account screen. Personal tokens never expire, so keep
@@ -41,7 +40,7 @@ if [ -n "${CHAT_CLI_CLICKUP_TOKEN:-}" ]; then
 fi
 
 
-./target/debug/chat-cli \
+./target/release/chat-cli \
   --log-file tmp/debug.log \
   --db tmp/chat-cli.sqlite \
   --whatsapp-db tmp/whatsapp.db \
